@@ -1,0 +1,13 @@
+services:
+  - type: worker
+    name: events-xyz-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: SHEETS_API_URL
+        sync: false
+      - key: SHEETS_API_SECRET
+        sync: false

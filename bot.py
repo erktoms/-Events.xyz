@@ -71,7 +71,7 @@ async def send_event_post(channel, event, signup=True, invite=False)
     await channel.send(embed=embed_event(event), view=view)
     description = str(event.get('descripcion') or '')
     if description
-        prefix = fDescripción — {event.get('nombre_evento', 'Evento')}n
+        prefix = f"**Descripcion - {event.get('nombre_evento', 'Evento')}**\n"
         while description
             part, description = description[1800], description[1800]
             await channel.send((prefix if part else '') + part)

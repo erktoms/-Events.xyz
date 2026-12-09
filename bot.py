@@ -3,14 +3,15 @@ import asyncio
 import json
 import logging
 import os
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 import aiohttp
 import discord
 from aiohttp import web
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("events_xyz")
@@ -30,6 +31,7 @@ INFO = "⚠️ Info Importante"
 ADMIN = "⚙️ Administrar Eventos"
 SIGNUPS = "✏️ Inscripciones"
 ADMIN_ROLE = "Admin Eventos"
+RESCUE_ROLE_PREFIX = "Rescate Resultados"
 
 LANG_COLUMNS = {
     "es": "modalidad_es",
@@ -39,9 +41,18 @@ LANG_COLUMNS = {
     "ro": "modalidad_ro",
 }
 
+LANGUAGE_CHOICES = [
+    ("Español", "es"),
+    ("English", "en"),
+    ("Русский", "ru"),
+    ("Português (Brasil)", "pt_br"),
+    ("Română", "ro"),
+]
+
 session = None
 translation_cache = {}
 server_cache = {}
+user_lang_cache = {}
 CACHE_SECONDS = 300
 
 
@@ -52,6 +63,8 @@ class EventsBot(commands.Bot):
 
         self.add_view(SignupView())
         self.add_view(InviteView())
+        self.add_view(EventManageView())
+        self.add_view(RescueOfferView())
 
         try:
             await api("health")
@@ -66,17 +79,30 @@ class EventsBot(commands.Bot):
         else:
             await self.tree.sync()
 
+        if not lifecycle_loop.is_running():
+            lifecycle_loop.start()
+
     async def close(self):
+        if lifecycle_loop.is_running():
+            lifecycle_loop.cancel()
         if session and not session.closed:
             await session.close()
         await super().close()
 
 
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
 bot = EventsBot(
     command_prefix="!",
-    intents=discord.Intents.default(),
+    intents=intents,
 )
 
+
+# ---------------------------------------------------------------------------
+# API & Cachés
+# ---------------------------------------------------------------------------
 
 async def api(action, **payload):
     async with session.post(
@@ -93,6 +119,8 @@ async def api(action, **payload):
 
 
 async def config(guild_id):
+    if not guild_id:
+        return None
     now = asyncio.get_running_loop().time()
     cache_key = str(guild_id)
     cached = server_cache.get(cache_key)
@@ -100,15 +128,7 @@ async def config(guild_id):
     if cached and cached[0] > now:
         return cached[1]
 
-    rows = await api("list_servers")
-    result = next(
-        (
-            row for row in rows
-            if str(row.get("id_servidor")) == cache_key
-        ),
-        None,
-    )
-
+    result = await api("get_server", id_servidor=cache_key)
     server_cache[cache_key] = (now + 60, result)
     return result
 
@@ -118,15 +138,56 @@ def language_code(value):
     return value if value in ("es", "en", "ru", "pt_br", "ro") else "es"
 
 
+async def user_language(guild_id, user_id=None, locale=None):
+    """Resuelve el idioma individual del usuario, con fallback a su locale de Discord o servidor."""
+    if user_id:
+        uid = str(user_id)
+        now = asyncio.get_running_loop().time()
+        cached = user_lang_cache.get(uid)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        try:
+            records = await api(
+                "list_records",
+                filters={"tipo_registro": "idioma_usuario", "id_usuario_discord": uid},
+            )
+            active = next(
+                (r for r in (records or []) if str(r.get("estado")) == "activo"),
+                None,
+            )
+            if active and active.get("valor_premio"):
+                lang = language_code(active["valor_premio"])
+                user_lang_cache[uid] = (now + CACHE_SECONDS, lang)
+                return lang
+        except Exception:
+            log.debug("No se pudo leer idioma individual de %s", uid)
+
+    if locale:
+        loc = str(locale).lower().replace("-", "_")
+        if loc.startswith("es"):
+            return "es"
+        if loc.startswith("en"):
+            return "en"
+        if loc.startswith("ru"):
+            return "ru"
+        if loc.startswith("pt"):
+            return "pt_br"
+        if loc.startswith("ro"):
+            return "ro"
+
+    server_cfg = await config(guild_id) if guild_id else None
+    return language_code((server_cfg or {}).get("idioma"))
+
+
 class DefaultFormat(dict):
     def __missing__(self, key):
         return "{" + key + "}"
 
 
-async def tr(guild_id, key, fallback=None, **variables):
-    """Obtiene un texto desde Traducciones según el idioma del servidor."""
-    server_config = await config(guild_id) if guild_id else None
-    language = language_code((server_config or {}).get("idioma"))
+async def tr(guild_id, key, fallback=None, *, user_id=None, locale=None, lang=None, **variables):
+    """Obtiene un texto traducido según idioma explícito, individual del usuario o servidor."""
+    language = language_code(lang) if lang else await user_language(guild_id, user_id=user_id, locale=locale)
 
     now = asyncio.get_running_loop().time()
     cached = translation_cache.get(language)
@@ -135,109 +196,302 @@ async def tr(guild_id, key, fallback=None, **variables):
         try:
             rows = await api("list_translations")
             texts = {}
-
             for row in rows or []:
                 value = row.get(language) or row.get("es")
                 if row.get("clave") and value:
                     texts[str(row["clave"])] = str(value)
-
             translation_cache[language] = (now + CACHE_SECONDS, texts)
             cached = translation_cache[language]
-
         except Exception:
             log.exception("No se pudo leer la hoja Traducciones")
             cached = (now + 30, {})
             translation_cache[language] = cached
 
     value = cached[1].get(key) or fallback or key
-
     try:
         return value.format_map(DefaultFormat(variables))
     except (ValueError, KeyError):
         return value
 
 
-async def catalog(guild_id, **filters):
-    """Lee el catálogo editable de Parametros."""
+async def catalog(guild_id=None, user_id=None, locale=None, **filters):
+    """Lee el catálogo editable de Parametros con modalidad localizada y mapa concatenado con el juego."""
     rows = await api("list_maps", **filters)
-    server_config = await config(guild_id)
-    language = language_code((server_config or {}).get("idioma"))
+    language = await user_language(guild_id, user_id=user_id, locale=locale)
     column = LANG_COLUMNS.get(language, "modalidad_es")
 
     for row in rows:
-        row["_modalidad_visible"] = (
-            row.get(column)
-            or row.get("modalidad_es")
-            or ""
-        )
+        mod_label = str(row.get(column) or row.get("modalidad_es") or "").strip()
+        game_label = str(row.get("juego") or "").strip()
+        map_label = str(row.get("mapa") or "").strip()
+        row["_modalidad_visible"] = mod_label
+        row["_mapa_con_juego"] = f"{map_label} ({game_label})" if game_label else map_label
 
     return rows
 
 
-def unique_choices(rows, key, display_key=None, current=""):
-    seen = set()
-    choices = []
-    current = (current or "").casefold()
+# ---------------------------------------------------------------------------
+# Utilidades de fechas, zonas horarias, permisos y formatos
+# ---------------------------------------------------------------------------
 
-    for row in rows:
-        value = str(row.get(key, "")).strip()
-        label = str(row.get(display_key or key, value)).strip()
+def resolve_timezone(raw_tz):
+    """Normaliza entrada de zona horaria (ej. UTC-3, America/Santiago, Chile, etc.)."""
+    text = str(raw_tz or "").strip()
+    if not text:
+        return None
+    try:
+        ZoneInfo(text)
+        return text
+    except ZoneInfoNotFoundError:
+        pass
 
-        if not value or value.casefold() in seen:
-            continue
-        if current and current not in label.casefold():
-            continue
+    lower = text.casefold()
+    # Permitir formato UTC+X / UTC-X / GMT+X / GMT-X
+    m = re.fullmatch(r"(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?", lower)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1  # Etc/GMT invierte signo
+        hours = int(m.group(2))
+        mins = int(m.group(3) or 0)
+        if mins == 0 and 0 <= hours <= 14:
+            if hours == 0:
+                return "UTC"
+            candidate = f"Etc/GMT{sign * hours:+d}"
+            try:
+                ZoneInfo(candidate)
+                return candidate
+            except ZoneInfoNotFoundError:
+                pass
 
-        seen.add(value.casefold())
-        choices.append(
-            app_commands.Choice(
-                name=label[:100],
-                value=value[:100],
-            )
-        )
-
-        if len(choices) == 25:
-            break
-
-    return choices
+    # Buscar coincidencia exacta o parcial insensible a mayúsculas
+    zones = sorted(available_timezones())
+    exact = next((z for z in zones if z.casefold() == lower), None)
+    if exact:
+        return exact
+    partial = [z for z in zones if lower in z.casefold()]
+    if len(partial) == 1:
+        return partial[0]
+    return None
 
 
-async def is_event_admin(interaction):
-    role = (
-        discord.utils.get(interaction.guild.roles, name=ADMIN_ROLE)
-        if interaction.guild
-        else None
-    )
+def parse_user_datetime(raw_value, tz_name):
+    """Acepta AAAA-MM-DD HH:MM o ISO 8601 y lo convierte a datetime con zona."""
+    text = str(raw_value or "").strip()
+    if not text:
+        raise ValueError("Fecha vacía")
+    tz = ZoneInfo(tz_name or "UTC")
+    normalized = text.replace("T", " ").replace("/", "-")
+    if normalized.endswith("Z"):
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.astimezone(tz)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        dt = datetime.strptime(normalized, "%Y-%m-%d %H:%M")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt
 
-    allowed = (
-        isinstance(interaction.user, discord.Member)
-        and role in interaction.user.roles
-        if role
-        else False
-    )
 
+def parse_iso(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+async def is_event_admin(interaction, silent=False):
+    guild = interaction.guild
+    if not guild or not isinstance(interaction.user, discord.Member):
+        return False
+
+    role = discord.utils.get(guild.roles, name=ADMIN_ROLE)
+    allowed = (role in interaction.user.roles) if role else False
+
+    # También permitir usuarios con permiso temporal de rescate activo en el servidor
     if not allowed:
+        rescue_role = discord.utils.find(
+            lambda r: r.name.startswith(RESCUE_ROLE_PREFIX),
+            interaction.user.roles,
+        )
+        if rescue_role:
+            allowed = True
+
+    if not allowed and not silent:
         await interaction.response.send_message(
             await tr(
                 interaction.guild_id,
                 "admin.role.required",
                 "Necesitas el rol **Admin Eventos**.",
+                user_id=interaction.user.id,
+                locale=interaction.locale,
             ),
             ephemeral=True,
         )
-
     return allowed
+
+
+async def check_server_sanction(guild_id):
+    """Devuelve el registro de sanción activa si el servidor está sancionado."""
+    records = await api(
+        "list_records",
+        filters={"tipo_registro": "sancion", "id_servidor": str(guild_id), "estado": "activa"},
+    )
+    now = datetime.now(ZoneInfo("UTC"))
+    for rec in records or []:
+        fin = parse_iso(rec.get("fecha_hora_fin_sancion"))
+        if fin and fin > now:
+            return rec
+        if fin and fin <= now:
+            await api(
+                "upsert_record",
+                record={**rec, "estado": "cumplida"},
+            )
+    return None
 
 
 def event_id(message):
     for embed in message.embeds if message else []:
         footer = embed.footer.text or ""
-        if footer.startswith("event_id:"):
-            return footer.split(":", 1)[1].strip()
+        if "event_id:" in footer:
+            part = footer.split("event_id:", 1)[1].strip()
+            return part.split()[0].strip()
     return None
 
 
-async def embed_event(event, guild_id):
+def is_drift_mode(modality_text):
+    return "drift" in str(modality_text or "").casefold()
+
+
+def format_result_value(row, drift=False):
+    status = str(row.get("estatus") or "")
+    if status != "Conforme":
+        return status or "Pendiente"
+    if drift or (row.get("puntaje_drift") not in ("", None)):
+        pts = int(float(row.get("puntaje_drift") or 0))
+        return f"{pts:,}".replace(",", ".") + " pts"
+    mins = int(float(row.get("minutos") or 0))
+    secs = int(float(row.get("segundos") or 0))
+    cents = int(float(row.get("centesimas") or 0))
+    return f"{mins:02d}:{secs:02d}.{cents:02d}"
+
+
+def result_sort_key(row, drift=False):
+    status = str(row.get("estatus") or "")
+    if status != "Conforme":
+        order = {"Descalificado": 1, "No asistió": 2}.get(status, 3)
+        return (1, order, 0, str(row.get("nombre_usuario_juego") or ""))
+    if drift or (row.get("puntaje_drift") not in ("", None)):
+        pts = float(row.get("puntaje_drift") or 0)
+        return (0, -pts, 0, str(row.get("nombre_usuario_juego") or ""))
+    mins = float(row.get("minutos") or 0)
+    secs = float(row.get("segundos") or 0)
+    cents = float(row.get("centesimas") or 0)
+    total_cs = round((mins * 60 + secs) * 100 + cents)
+    return (0, total_cs, 0, str(row.get("nombre_usuario_juego") or ""))
+
+
+def compute_standings(rows, drift=False):
+    """Calcula puestos por carrera y ranking general agregado."""
+    by_race = {}
+    participants = {}
+
+    for r in rows:
+        uid = str(r.get("id_usuario_discord") or "")
+        if not uid:
+            continue
+        participants[uid] = {
+            "id_usuario_discord": uid,
+            "nombre_usuario_juego": r.get("nombre_usuario_juego") or uid,
+            "id_servidor_participante": str(r.get("id_servidor_participante") or ""),
+            "nombre_servidor": r.get("nombre_servidor") or "",
+        }
+        race_num = int(float(r.get("numero_carrera") or 0))
+        if race_num >= 1:
+            by_race.setdefault(race_num, []).append(r)
+
+    race_rankings = {}
+    for race_num, race_rows in sorted(by_race.items()):
+        ordered = sorted(race_rows, key=lambda x: result_sort_key(x, drift=drift))
+        pos = 1
+        for item in ordered:
+            if item.get("estatus") == "Conforme":
+                item["puesto_carrera"] = pos
+                pos += 1
+            else:
+                item["puesto_carrera"] = ""
+        race_rankings[race_num] = ordered
+
+    # Ranking general: suma de tiempos / puntos en carreras disputadas
+    general_list = []
+    for uid, pinfo in participants.items():
+        user_races = [
+            r for r in rows
+            if str(r.get("id_usuario_discord")) == uid and int(float(r.get("numero_carrera") or 0)) >= 1
+        ]
+        if not user_races:
+            general_list.append({**pinfo, "estatus": "Inscrito", "total_val": None, "races_ok": 0})
+            continue
+
+        ok_races = [r for r in user_races if r.get("estatus") == "Conforme"]
+        if not ok_races:
+            last_status = user_races[-1].get("estatus") or "No asistió"
+            general_list.append({**pinfo, "estatus": last_status, "total_val": None, "races_ok": 0})
+            continue
+
+        if drift:
+            total_pts = sum(int(float(r.get("puntaje_drift") or 0)) for r in ok_races)
+            general_list.append({
+                **pinfo,
+                "estatus": "Conforme",
+                "puntaje_drift": total_pts,
+                "total_val": -total_pts,
+                "races_ok": len(ok_races),
+            })
+        else:
+            total_cs = sum(
+                round((float(r.get("minutos") or 0) * 60 + float(r.get("segundos") or 0)) * 100 + float(r.get("centesimas") or 0))
+                for r in ok_races
+            )
+            mins = total_cs // 6000
+            rem = total_cs % 6000
+            secs = rem // 100
+            cents = rem % 100
+            general_list.append({
+                **pinfo,
+                "estatus": "Conforme",
+                "minutos": mins,
+                "segundos": secs,
+                "centesimas": cents,
+                "total_val": total_cs,
+                "races_ok": len(ok_races),
+            })
+
+    general_list.sort(
+        key=lambda x: (
+            0 if x["estatus"] == "Conforme" else 1,
+            -x["races_ok"] if x["estatus"] == "Conforme" else 0,
+            x["total_val"] if x["total_val"] is not None else 0,
+            x["nombre_usuario_juego"],
+        )
+    )
+    pos = 1
+    for item in general_list:
+        if item["estatus"] == "Conforme":
+            item["puesto_general"] = pos
+            pos += 1
+        else:
+            item["puesto_general"] = ""
+
+    return race_rankings, general_list
+
+
+# ---------------------------------------------------------------------------
+# Embeds y publicación de eventos
+# ---------------------------------------------------------------------------
+
+async def embed_event(event, guild_id, updated_banner=False):
     internal = event.get("tipo_evento") == "interno"
     embed = discord.Embed(
         title=event.get("nombre_evento", "Evento"),
@@ -246,39 +500,30 @@ async def embed_event(event, guild_id):
 
     type_key = "event.type.internal" if internal else "event.type.clans"
     type_fallback = "Evento Interno" if internal else "Evento Entre Clanes"
-    embed.set_author(
-        name=await tr(guild_id, type_key, type_fallback)
-    )
+    type_label = await tr(guild_id, type_key, type_fallback)
+    if updated_banner:
+        type_label = f"Actualización de {type_label}"
+    embed.set_author(name=type_label)
 
     modality = event.get("modalidad", "—")
+    game_name = str(event.get("juego") or "").strip()
+    map_name = str(event.get("mapa") or "—").strip()
+    map_display = f"{map_name} ({game_name})" if game_name and f"({game_name})" not in map_name else map_name
 
-    if event.get("juego") and event.get("mapa"):
+    if game_name and map_name != "—":
         try:
-            rows = await api("list_maps", juego=event.get("juego"))
-            server_config = await config(guild_id)
-            language = language_code((server_config or {}).get("idioma"))
-            column = LANG_COLUMNS.get(language, "modalidad_es")
-
-            catalog_row = next(
-                (
-                    row for row in rows
-                    if str(row.get("mapa")) == str(event.get("mapa"))
-                    and str(row.get("modalidad_es"))
-                ),
+            rows = await api("list_maps", juego=game_name)
+            server_cfg = await config(guild_id)
+            lang = language_code((server_cfg or {}).get("idioma"))
+            col = LANG_COLUMNS.get(lang, "modalidad_es")
+            match = next(
+                (r for r in rows if str(r.get("mapa")) == map_name),
                 None,
             )
-
-            if catalog_row:
-                modality = (
-                    catalog_row.get(column)
-                    or catalog_row.get("modalidad_es")
-                    or modality
-                )
-
+            if match:
+                modality = match.get(col) or match.get("modalidad_es") or modality
         except Exception:
-            log.exception(
-                "No se pudo localizar la modalidad traducida del evento"
-            )
+            log.debug("No se pudo traducir modalidad del embed")
 
     if not internal:
         clan_template = await tr(
@@ -288,11 +533,7 @@ async def embed_event(event, guild_id):
             nombre_clan=event.get("nombre_servidor_creador", "—"),
         )
         embed.add_field(
-            name=await tr(
-                guild_id,
-                "event.field.management",
-                "Gestión de evento",
-            ),
+            name=await tr(guild_id, "event.field.management", "Gestión de evento"),
             value=clan_template,
             inline=False,
         )
@@ -303,59 +544,32 @@ async def embed_event(event, guild_id):
     )
     embed.add_field(
         name=await tr(guild_id, "event.field.map", "Mapa"),
-        value=event.get("mapa", "—"),
+        value=map_display,
     )
     embed.add_field(
-        name=await tr(
-            guild_id,
-            "event.field.laps",
-            "Cantidad de vueltas",
-        ),
+        name=await tr(guild_id, "event.field.laps", "Cantidad de vueltas"),
         value=str(
             event.get("cantidad_vueltas")
-            or await tr(
-                guild_id,
-                "event.laps.not_applicable",
-                "No aplica",
-            )
+            or await tr(guild_id, "event.laps.not_applicable", "No aplica")
         ),
     )
 
-    date_fields = [
-        (
-            await tr(guild_id, "event.field.start", "Fecha y hora"),
-            "fecha_hora_inicio",
-        ),
-        (
-            await tr(
-                guild_id,
-                "event.field.signup_deadline",
-                "Inscripciones hasta",
-            ),
-            "fecha_hora_cierre_inscripciones",
-        ),
-    ]
-
-    for label, key in date_fields:
-        try:
-            timestamp = int(
-                datetime.fromisoformat(
-                    str(event[key]).replace("Z", "+00:00")
-                ).timestamp()
-            )
+    for label, key in [
+        (await tr(guild_id, "event.field.start", "Fecha y hora"), "fecha_hora_inicio"),
+        (await tr(guild_id, "event.field.signup_deadline", "Inscripciones hasta"), "fecha_hora_cierre_inscripciones"),
+    ]:
+        dt = parse_iso(event.get(key))
+        if dt:
+            ts = int(dt.timestamp())
             embed.add_field(
                 name=label,
-                value=f"<t:{timestamp}:F> (<t:{timestamp}:R>)",
+                value=f"<t:{ts}:F> (<t:{ts}:R>)",
                 inline=False,
             )
-        except (KeyError, ValueError, TypeError):
-            pass
 
     if not internal:
         try:
-            clans = json.loads(
-                event.get("servidores_confirmados_ids") or "[]"
-            )
+            clans = json.loads(event.get("servidores_confirmados_ids") or "[]")
         except (TypeError, ValueError):
             clans = []
 
@@ -363,36 +577,17 @@ async def embed_event(event, guild_id):
             server_rows = await api("list_servers")
         except Exception:
             server_rows = []
-            log.exception(
-                "No se pudieron cargar los nombres de los clanes confirmados"
-            )
 
         clan_names = {
-            str(server.get("id_servidor")): (
-                server.get("nombre_clan")
-                or server.get("nombre_servidor")
-                or str(server.get("id_servidor"))
-            )
-            for server in server_rows
+            str(s.get("id_servidor")): (s.get("nombre_clan") or s.get("nombre_servidor") or str(s.get("id_servidor")))
+            for s in server_rows
         }
-
-        confirmed_names = [
-            clan_names.get(str(server_id), str(server_id))
-            for server_id in clans
-        ]
+        confirmed_names = [clan_names.get(str(sid), str(sid)) for sid in clans]
 
         embed.add_field(
-            name=await tr(
-                guild_id,
-                "event.field.confirmed_clans",
-                "Clanes confirmados",
-            ),
+            name=await tr(guild_id, "event.field.confirmed_clans", "Clanes confirmados"),
             value=", ".join(confirmed_names)
-            or await tr(
-                guild_id,
-                "event.confirmed.none",
-                "Ningún clan confirmado todavía",
-            ),
+            or await tr(guild_id, "event.confirmed.none", "Ningún clan confirmado todavía"),
             inline=False,
         )
 
@@ -400,22 +595,15 @@ async def embed_event(event, guild_id):
         warning = await tr(
             guild_id,
             "event.pause.warning",
-            "⚠️EVENTO PAUSADO, NO BORRAR ESTE MENSAJE SIN QUE SEA "
-            "CANCELADO EL EVENTO PREVIAMENTE ⚠️",
+            "⚠️EVENTO PAUSADO, NO BORRAR ESTE MENSAJE SIN QUE SEA CANCELADO EL EVENTO PREVIAMENTE ⚠️",
         )
         note = await tr(
             guild_id,
             "event.pause.note",
             "(O que los administradores acuerden Fecha / hora)",
         )
-
         embed.add_field(
-            name="⚠️ "
-            + await tr(
-                guild_id,
-                "event.status.paused",
-                "Evento pausado",
-            ),
+            name="⚠️ " + await tr(guild_id, "event.status.paused", "Evento pausado"),
             value=f"**{warning}**\n\n_*{note}_*",
             inline=False,
         )
@@ -424,36 +612,28 @@ async def embed_event(event, guild_id):
     return embed
 
 
-async def send_event_post(channel, event, signup=True, invite=False):
+async def send_event_post(channel, event, signup=True, invite=False, manage=False, updated_banner=False):
     guild_id = channel.guild.id
 
     if signup:
-        view = SignupView(
-            await tr(guild_id, "signup.button.signup", "Inscribirme")
-        )
+        view = SignupView(await tr(guild_id, "signup.button.signup", "Inscribirme"))
     elif invite:
         view = InviteView(
-            await tr(
-                guild_id,
-                "invite.button.accept",
-                "Aceptar invitación",
-            ),
-            await tr(
-                guild_id,
-                "invite.button.reject",
-                "Rechazar invitación",
-            ),
+            await tr(guild_id, "invite.button.accept", "Aceptar invitación"),
+            await tr(guild_id, "invite.button.reject", "Rechazar invitación"),
         )
+    elif manage:
+        view = EventManageView(paused=(event.get("estado") == "pausado"))
     else:
         view = None
 
     message = await channel.send(
-        embed=await embed_event(event, guild_id),
+        embed=await embed_event(event, guild_id, updated_banner=updated_banner),
         view=view,
     )
 
     description = str(event.get("descripcion") or "")
-    if description:
+    if description and not manage:
         title = await tr(
             guild_id,
             "event.description.title",
@@ -461,7 +641,6 @@ async def send_event_post(channel, event, signup=True, invite=False):
             nombre_evento=event.get("nombre_evento", "Evento"),
         )
         prefix = f"**{title}**\n"
-
         while description:
             part = description[:1800]
             description = description[1800:]
@@ -471,340 +650,329 @@ async def send_event_post(channel, event, signup=True, invite=False):
     return message
 
 
-class SignupModal(discord.ui.Modal):
-    def __init__(self, event_id_value, default, title, prompt, placeholder):
-        super().__init__(title=title, timeout=300)
-        self.event_id_value = event_id_value
-        self.username = discord.ui.TextInput(
-            label=prompt[:45],
-            placeholder=placeholder[:100],
-            max_length=80,
-        )
-        self.username.default = default[:80]
-        self.add_item(self.username)
-
-    async def on_submit(self, interaction):
-        try:
-            event = await api(
-                "get_event",
-                id_evento=self.event_id_value,
-            )
-
-            if not event or event.get("estado") != "publicado":
-                return await interaction.response.send_message(
-                    await tr(
-                        interaction.guild_id,
-                        "signup.unavailable",
-                        "Inscripciones no disponibles.",
-                    ),
-                    ephemeral=True,
-                )
-
-            if event.get("tipo_evento") == "entre_clanes":
-                confirmed = json.loads(
-                    event.get("servidores_confirmados_ids") or "[]"
-                )
-                if str(interaction.guild_id) not in {
-                    str(server_id) for server_id in confirmed
-                }:
-                    return await interaction.response.send_message(
-                        await tr(
-                            interaction.guild_id,
-                            "signup.server_unconfirmed",
-                            "Este servidor todavía no confirmó su participación.",
-                        ),
-                        ephemeral=True,
+async def refresh_event_messages(event_obj, updated_banner=False):
+    """Actualiza embeds en canales de administración e inscripciones donde siga activo el mensaje."""
+    eid = event_obj["id_evento"]
+    parts = await api("list_clan_participations", id_evento=eid)
+    for p in parts or []:
+        gid = int(p["id_servidor"])
+        guild = bot.get_guild(gid)
+        if not guild:
+            continue
+        # Mensaje de inscripción
+        if p.get("id_canal_inscripciones") and p.get("id_mensaje_evento"):
+            ch = guild.get_channel(int(p["id_canal_inscripciones"]))
+            if ch:
+                try:
+                    msg = await ch.fetch_message(int(p["id_mensaje_evento"]))
+                    await msg.edit(
+                        embed=await embed_event(event_obj, gid, updated_banner=updated_banner),
+                        view=SignupView(await tr(gid, "signup.button.signup", "Inscribirme")),
                     )
+                except Exception:
+                    log.debug("No se pudo editar mensaje de inscripción en %s", gid)
+        # Mensaje de administración
+        if p.get("id_canal_admin") and p.get("id_mensaje_invitacion"):
+            ch_adm = guild.get_channel(int(p["id_canal_admin"]))
+            if ch_adm:
+                try:
+                    msg_adm = await ch_adm.fetch_message(int(p["id_mensaje_invitacion"]))
+                    is_creator = str(gid) == str(event_obj.get("id_servidor_creador"))
+                    view = (
+                        EventManageView(paused=(event_obj.get("estado") == "pausado"))
+                        if is_creator
+                        else InviteView(
+                            await tr(gid, "invite.button.accept", "Aceptar invitación"),
+                            await tr(gid, "invite.button.reject", "Rechazar invitación"),
+                        )
+                    )
+                    await msg_adm.edit(
+                        embed=await embed_event(event_obj, gid, updated_banner=updated_banner),
+                        view=view,
+                    )
+                except Exception:
+                    log.debug("No se pudo editar mensaje admin en %s", gid)
 
-            await api(
-                "register",
-                participant={
-                    "id_evento": self.event_id_value,
-                    "id_servidor_participante": str(interaction.guild_id),
-                    "nombre_servidor": interaction.guild.name,
-                    "nombre_usuario_juego": self.username.value.strip(),
-                    "id_usuario_discord": str(interaction.user.id),
-                },
+
+# ---------------------------------------------------------------------------
+# Flujo interactivo estilo RedList para crear eventos (/evento)
+# ---------------------------------------------------------------------------
+
+class EventDraft:
+    def __init__(self, creator_interaction, tipo, nombre, inicio_dt, cierre_dt, descripcion):
+        self.guild_id = creator_interaction.guild_id
+        self.guild_name = creator_interaction.guild.name
+        self.user_id = creator_interaction.user.id
+        self.locale = creator_interaction.locale
+        self.tipo = tipo
+        self.nombre = nombre
+        self.inicio_dt = inicio_dt
+        self.cierre_dt = cierre_dt
+        self.descripcion = descripcion
+        self.modalidad_id = None
+        self.modalidad_label = None
+        self.mapa_row = None
+        self.vueltas = "No aplica"
+        self.invite_ids = []
+        self.catalog_rows = []
+        self.servers_rows = []
+
+
+class ModalitySelect(discord.ui.Select):
+    def __init__(self, draft: EventDraft, options_list):
+        self.draft = draft
+        opts = [
+            discord.SelectOption(
+                label=label[:100],
+                value=mod_id[:100],
+                description=f"Juegos: {', '.join(sorted(games))}"[:100],
             )
+            for mod_id, label, games in options_list[:25]
+        ]
+        super().__init__(placeholder="Elige una modalidad...", min_values=1, max_values=1, options=opts)
 
-            await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "signup.confirmed",
-                    "Inscripción confirmada.",
-                ),
-                view=CancelSignup(
-                    self.event_id_value,
-                    await tr(
-                        interaction.guild_id,
-                        "signup.cancel.button",
-                        "Cancelar inscripción",
-                    ),
-                ),
-                ephemeral=True,
-            )
-
-        except Exception as ex:
-            await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "signup.error",
-                    "No se pudo inscribir: {error}",
-                    error=ex,
-                ),
-                ephemeral=True,
-            )
-
-
-class SignupView(discord.ui.View):
-    def __init__(self, label="Inscribirme"):
-        super().__init__(timeout=None)
-        self.children[0].label = label
-
-    @discord.ui.button(
-        label="Inscribirme",
-        style=discord.ButtonStyle.success,
-        custom_id="events:signup",
-    )
-    async def signup(self, interaction, button):
-        current_event_id = event_id(interaction.message)
-
-        if not current_event_id:
-            return await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "signup.no_event_id",
-                    "No pude identificar el evento.",
-                ),
-                ephemeral=True,
-            )
-
-        await interaction.response.send_modal(
-            SignupModal(
-                current_event_id,
-                interaction.user.name,
-                await tr(
-                    interaction.guild_id,
-                    "signup.modal.title",
-                    "Inscripción al evento",
-                ),
-                await tr(
-                    interaction.guild_id,
-                    "signup.prompt.username",
-                    "Digite su nombre de usuario en el juego",
-                ),
-                await tr(
-                    interaction.guild_id,
-                    "signup.prompt.username.placeholder",
-                    "Obligatorio para récords y ranking",
-                ),
-            )
+    async def callback(self, interaction: discord.Interaction):
+        chosen_id = self.values[0]
+        self.draft.modalidad_id = chosen_id
+        matching = [r for r in self.draft.catalog_rows if str(r.get("modalidad_id")) == chosen_id]
+        self.draft.modalidad_label = (
+            matching[0].get("_modalidad_visible") or matching[0].get("modalidad_es") or chosen_id
+            if matching else chosen_id
         )
-
-
-class CancelSignup(discord.ui.View):
-    def __init__(self, event_id_value, label="Cancelar inscripción"):
-        super().__init__(timeout=600)
-        self.event_id_value = event_id_value
-        self.children[0].label = label
-
-    @discord.ui.button(
-        label="Cancelar inscripción",
-        style=discord.ButtonStyle.danger,
-    )
-    async def cancel(self, interaction, button):
-        await api(
-            "unregister",
-            id_evento=self.event_id_value,
-            id_usuario_discord=str(interaction.user.id),
-        )
+        view = MapPickerView(self.draft, matching, page=0)
         await interaction.response.edit_message(
-            content=await tr(
-                interaction.guild_id,
-                "signup.cancelled",
-                "Inscripción cancelada.",
+            content=(
+                f"**{self.draft.nombre}** — Modalidad: **{self.draft.modalidad_label}**\n"
+                "Selecciona un mapa. Cada opción incluye el juego:"
             ),
-            view=None,
+            view=view,
         )
 
 
-class InviteView(discord.ui.View):
-    def __init__(
-        self,
-        accept_label="Aceptar invitación",
-        reject_label="Rechazar invitación",
-    ):
-        super().__init__(timeout=None)
-        self.children[0].label = accept_label
-        self.children[1].label = reject_label
+class ModalityPickerView(discord.ui.View):
+    def __init__(self, draft: EventDraft):
+        super().__init__(timeout=300)
+        grouped = {}
+        for r in draft.catalog_rows:
+            mid = str(r.get("modalidad_id") or "").strip()
+            mlabel = str(r.get("_modalidad_visible") or r.get("modalidad_es") or "").strip()
+            game = str(r.get("juego") or "").strip()
+            if not mid or not mlabel:
+                continue
+            if mid not in grouped:
+                grouped[mid] = [mid, mlabel, set()]
+            if game:
+                grouped[mid][2].add(game)
+        self.add_item(ModalitySelect(draft, list(grouped.values())))
 
-    @discord.ui.button(
-        label="Aceptar invitación",
-        style=discord.ButtonStyle.success,
-        custom_id="events:accept",
+
+class MapSelect(discord.ui.Select):
+    def __init__(self, draft: EventDraft, page_rows, page_idx, total_pages):
+        self.draft = draft
+        self.page_rows = page_rows
+        opts = [
+            discord.SelectOption(
+                label=r["_mapa_con_juego"][:100],
+                value=str(r["mapa_id"])[:100],
+            )
+            for r in page_rows[:25]
+        ]
+        placeholder = (
+            f"Mapas (pág. {page_idx + 1}/{total_pages})..."
+            if total_pages > 1
+            else "Selecciona un mapa..."
+        )
+        super().__init__(placeholder=placeholder, min_values=1, max_values=1, options=opts)
+
+    async def callback(self, interaction: discord.Interaction):
+        chosen_map_id = self.values[0]
+        selected = next(
+            (r for r in self.draft.catalog_rows if str(r.get("mapa_id")) == chosen_map_id),
+            None,
+        )
+        if not selected:
+            return await interaction.response.send_message("Mapa no encontrado.", ephemeral=True)
+
+        self.draft.mapa_row = selected
+        view = LapsPickerView(self.draft)
+        await interaction.response.edit_message(
+            content=(
+                f"**{self.draft.nombre}**\n"
+                f"Modalidad: **{self.draft.modalidad_label}** · Mapa: **{selected['_mapa_con_juego']}**\n"
+                "Selecciona la cantidad de vueltas (o **No aplica**):"
+            ),
+            view=view,
+        )
+
+
+class MapPickerView(discord.ui.View):
+    def __init__(self, draft: EventDraft, map_rows, page=0):
+        super().__init__(timeout=300)
+        self.draft = draft
+        self.map_rows = map_rows
+        self.page = page
+        page_size = 25
+        total_pages = max(1, (len(map_rows) + page_size - 1) // page_size)
+        start = page * page_size
+        chunk = map_rows[start:start + page_size]
+
+        self.add_item(MapSelect(draft, chunk, page, total_pages))
+
+        if total_pages > 1:
+            prev_btn = discord.ui.Button(label="◀ Anterior", style=discord.ButtonStyle.secondary, disabled=(page == 0))
+            next_btn = discord.ui.Button(label="Siguiente ▶", style=discord.ButtonStyle.secondary, disabled=(page >= total_pages - 1))
+
+            async def go_prev(inter: discord.Interaction):
+                await inter.response.edit_message(view=MapPickerView(self.draft, self.map_rows, self.page - 1))
+
+            async def go_next(inter: discord.Interaction):
+                await inter.response.edit_message(view=MapPickerView(self.draft, self.map_rows, self.page + 1))
+
+            prev_btn.callback = go_prev
+            next_btn.callback = go_next
+            self.add_item(prev_btn)
+            self.add_item(next_btn)
+
+
+class LapsSelect(discord.ui.Select):
+    def __init__(self, draft: EventDraft):
+        self.draft = draft
+        opts = [discord.SelectOption(label="No aplica", value="No aplica")]
+        for n in range(1, 21):
+            opts.append(discord.SelectOption(label=f"{n} vuelta{'s' if n > 1 else ''}", value=str(n)))
+        super().__init__(placeholder="Cantidad de vueltas...", min_values=1, max_values=1, options=opts[:25])
+
+    async def callback(self, interaction: discord.Interaction):
+        self.draft.vueltas = self.values[0]
+        if self.draft.tipo == "entre_clanes":
+            servers = await api("list_servers", exclude_id=str(self.draft.guild_id))
+            if not servers:
+                return await interaction.response.edit_message(
+                    content="No hay otros servidores conectados configurados para invitar.",
+                    view=None,
+                )
+            self.draft.servers_rows = servers
+            await interaction.response.edit_message(
+                content=(
+                    f"**{self.draft.nombre}**\n"
+                    "Selecciona los servidores/clanes a invitar:"
+                ),
+                view=ServerPickerView(self.draft, servers, page=0),
+            )
+        else:
+            await show_event_preview(interaction, self.draft)
+
+
+class LapsPickerView(discord.ui.View):
+    def __init__(self, draft: EventDraft):
+        super().__init__(timeout=300)
+        self.add_item(LapsSelect(draft))
+
+
+class ServerMultiSelect(discord.ui.Select):
+    def __init__(self, draft: EventDraft, chunk, page, total_pages):
+        self.draft = draft
+        opts = [
+            discord.SelectOption(
+                label=f"{s.get('nombre_clan') or s.get('nombre_servidor')}"[:100],
+                value=str(s["id_servidor"]),
+                description=f"ID: {s['id_servidor']}"[:100],
+                default=(str(s["id_servidor"]) in draft.invite_ids),
+            )
+            for s in chunk[:25]
+        ]
+        super().__init__(
+            placeholder=f"Selecciona servidores (pág. {page + 1}/{total_pages})...",
+            min_values=1,
+            max_values=len(opts),
+            options=opts,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        for v in self.values:
+            if v not in self.draft.invite_ids:
+                self.draft.invite_ids.append(v)
+        await show_event_preview(interaction, self.draft)
+
+
+class ServerPickerView(discord.ui.View):
+    def __init__(self, draft: EventDraft, servers, page=0):
+        super().__init__(timeout=300)
+        page_size = 25
+        total_pages = max(1, (len(servers) + page_size - 1) // page_size)
+        chunk = servers[page * page_size:(page + 1) * page_size]
+        self.add_item(ServerMultiSelect(draft, chunk, page, total_pages))
+
+
+async def show_event_preview(interaction: discord.Interaction, draft: EventDraft):
+    server_cfg = await config(draft.guild_id)
+    selected = draft.mapa_row or {}
+    game_label = selected.get("juego", "")
+    map_label = selected.get("mapa", "")
+    map_with_game = selected.get("_mapa_con_juego") or map_label
+
+    data = {
+        "tipo_evento": draft.tipo,
+        "nombre_evento": draft.nombre,
+        "modalidad": draft.modalidad_label,
+        "mapa": map_label,
+        "juego": game_label,
+        "cantidad_vueltas": draft.vueltas,
+        "fecha_hora_inicio": draft.inicio_dt.isoformat(),
+        "fecha_hora_cierre_inscripciones": draft.cierre_dt.isoformat(),
+        "zona_horaria_creador": (server_cfg or {}).get("zona_horaria", "UTC"),
+        "descripcion": draft.descripcion,
+        "servidores_invitados_ids": draft.invite_ids,
+        "servidores_confirmados_ids": [],
+    }
+
+    type_label = await tr(
+        draft.guild_id,
+        "event.type.internal" if draft.tipo == "interno" else "event.type.clans",
+        "Evento Interno" if draft.tipo == "interno" else "Evento Entre Clanes",
+        user_id=draft.user_id,
+        locale=draft.locale,
     )
-    async def accept(self, interaction, button):
-        if not await is_event_admin(interaction):
-            return
 
-        current_event_id = event_id(interaction.message)
-
-        try:
-            event = await api(
-                "get_event",
-                id_evento=current_event_id,
-            )
-
-            if not event:
-                return await interaction.response.send_message(
-                    await tr(
-                        interaction.guild_id,
-                        "event.not_available",
-                        "El evento ya no está disponible.",
-                    ),
-                    ephemeral=True,
-                )
-
-            server_config = await config(interaction.guild_id)
-            if not server_config:
-                return await interaction.response.send_message(
-                    await tr(
-                        interaction.guild_id,
-                        "invite.server_unconfigured",
-                        "Este servidor no está configurado en Events.xyz.",
-                    ),
-                    ephemeral=True,
-                )
-
-            await api(
-                "update_clan_participation",
-                id_evento=current_event_id,
-                id_servidor=str(interaction.guild_id),
-                patch={
-                    "estado_participacion": "aceptado",
-                    "id_usuario_decision": str(interaction.user.id),
-                },
-            )
-
-            confirmed = json.loads(
-                event.get("servidores_confirmados_ids") or "[]"
-            )
-            if str(interaction.guild_id) not in map(str, confirmed):
-                confirmed.append(str(interaction.guild_id))
-
-            await api(
-                "update_event",
-                id_evento=current_event_id,
-                patch={
-                    "servidores_confirmados_ids": confirmed,
-                    "estado": "publicado",
-                },
-            )
-
-            event["servidores_confirmados_ids"] = json.dumps(confirmed)
-            event["estado"] = "publicado"
-
-            channel_id = server_config.get("id_canal_inscripciones")
-            channel = (
-                interaction.guild.get_channel(int(channel_id))
-                if channel_id
-                else None
-            )
-
-            if not channel:
-                return await interaction.response.send_message(
-                    await tr(
-                        interaction.guild_id,
-                        "invite.signup_channel_missing",
-                        "Falta configurar Inscripciones.",
-                    ),
-                    ephemeral=True,
-                )
-
-            await send_event_post(channel, event)
-
-            await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "invite.accepted",
-                    "Invitación aceptada y publicada.",
-                ),
-                ephemeral=True,
-            )
-
-        except Exception as ex:
-            await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "invite.accept.error",
-                    "No se pudo aceptar: {error}",
-                    error=ex,
-                ),
-                ephemeral=True,
-            )
-
-    @discord.ui.button(
-        label="Rechazar invitación",
-        style=discord.ButtonStyle.danger,
-        custom_id="events:reject",
+    preview_text = (
+        f"**{type_label}**\n"
+        f"**{draft.modalidad_label}** · **{map_with_game}**\n"
+        f"**{await tr(draft.guild_id, 'event.field.start', 'Fecha y hora')}:** "
+        f"<t:{int(draft.inicio_dt.timestamp())}:F>\n"
+        f"**{await tr(draft.guild_id, 'event.field.signup_deadline', 'Inscripciones hasta')}:** "
+        f"<t:{int(draft.cierre_dt.timestamp())}:F>\n"
+        f"**{await tr(draft.guild_id, 'event.field.laps', 'Cantidad de vueltas')}:** "
+        f"{draft.vueltas}\n\n"
+        f"{await tr(draft.guild_id, 'event.timezone.reminder', 'Recuerda elegir una fecha y hora adecuadas para todos los participantes.')}\n\n"
+        f"{await tr(draft.guild_id, 'event.description.hint', 'Considera incluir tipos de auto, reglamentos y parámetros de jueces.')}\n\n"
+        f"**{await tr(draft.guild_id, 'event.field.description', 'Descripción')}:**\n"
+        f"{draft.descripcion[:700]}"
     )
-    async def reject(self, interaction, button):
-        if not await is_event_admin(interaction):
-            return
 
-        current_event_id = event_id(interaction.message)
-
-        try:
-            await api(
-                "update_clan_participation",
-                id_evento=current_event_id,
-                id_servidor=str(interaction.guild_id),
-                patch={
-                    "estado_participacion": "rechazado",
-                    "id_usuario_decision": str(interaction.user.id),
-                },
-            )
-
-            await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "invite.rejected",
-                    "Invitación rechazada para este servidor.",
-                ),
-                ephemeral=True,
-            )
-
-        except Exception as ex:
-            await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "invite.reject.error",
-                    "No se pudo guardar el rechazo: {error}",
-                    error=ex,
-                ),
-                ephemeral=True,
-            )
+    embed = discord.Embed(title=draft.nombre, description=preview_text[:4000], color=0xD62828)
+    view = ConfirmCreate(
+        data,
+        draft.invite_ids,
+        await tr(draft.guild_id, "event.create.confirm", "Confirmar evento", user_id=draft.user_id),
+        await tr(draft.guild_id, "event.create.discard", "Descartar", user_id=draft.user_id),
+    )
+    await interaction.response.edit_message(
+        content=await tr(draft.guild_id, "event.create.review", "Revisa la información antes de confirmar.", user_id=draft.user_id),
+        embed=embed,
+        view=view,
+    )
 
 
 class ConfirmCreate(discord.ui.View):
-    def __init__(
-        self,
-        data,
-        invite_ids,
-        confirm_label="Confirmar evento",
-        discard_label="Descartar",
-    ):
+    def __init__(self, data, invite_ids, confirm_label="Confirmar evento", discard_label="Descartar"):
         super().__init__(timeout=300)
         self.data = data
         self.invite_ids = invite_ids
         self.children[0].label = confirm_label
         self.children[1].label = discard_label
 
-    @discord.ui.button(
-        label="Confirmar evento",
-        style=discord.ButtonStyle.primary,
-    )
-    async def confirm(self, interaction, button):
+    @discord.ui.button(label="Confirmar evento", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction: discord.Interaction, button):
         if not await is_event_admin(interaction):
             return
 
@@ -816,110 +984,106 @@ class ConfirmCreate(discord.ui.View):
                 "id_usuario_creador": str(interaction.user.id),
             }
 
-            if event_data["tipo_evento"] == "interno":
-                event_data["estado"] = "publicado"
-                event = await api("create_event", event=event_data)
-                server_config = await config(interaction.guild_id)
+            creator_cfg = await config(interaction.guild_id)
+            signup_ch = (
+                interaction.guild.get_channel(int(creator_cfg["id_canal_inscripciones"]))
+                if creator_cfg and creator_cfg.get("id_canal_inscripciones")
+                else None
+            )
+            admin_ch = (
+                interaction.guild.get_channel(int(creator_cfg["id_canal_admin_eventos"]))
+                if creator_cfg and creator_cfg.get("id_canal_admin_eventos")
+                else None
+            )
 
-                channel = (
-                    interaction.guild.get_channel(
-                        int(server_config["id_canal_inscripciones"])
-                    )
-                    if server_config
-                    else None
-                )
-
-                if not channel:
-                    return await interaction.response.edit_message(
-                        content=await tr(
-                            interaction.guild_id,
-                            "event.create.no_signup_channel",
-                            "No existe canal Inscripciones configurado.",
-                        ),
-                        embed=None,
-                        view=None,
-                    )
-
-                await send_event_post(channel, event)
-
-                await interaction.response.edit_message(
-                    content=await tr(
-                        interaction.guild_id,
-                        "event.create.internal_published",
-                        "Evento interno publicado.",
-                    ),
+            if not signup_ch:
+                return await interaction.response.edit_message(
+                    content=await tr(interaction.guild_id, "event.create.no_signup_channel", "No existe canal Inscripciones configurado."),
                     embed=None,
                     view=None,
                 )
 
+            if event_data["tipo_evento"] == "interno":
+                event_data["estado"] = "publicado"
+                event = await api("create_event", event=event_data)
+                msg_signup = await send_event_post(signup_ch, event, signup=True)
+                msg_admin = await send_event_post(admin_ch, event, signup=False, manage=True) if admin_ch else None
+
+                await api(
+                    "upsert_clan_participation",
+                    participation={
+                        "id_evento": event["id_evento"],
+                        "id_servidor": str(interaction.guild_id),
+                        "nombre_servidor": interaction.guild.name,
+                        "estado_participacion": "aceptado",
+                        "id_usuario_decision": str(interaction.user.id),
+                        "id_canal_admin": str(admin_ch.id) if admin_ch else "",
+                        "id_mensaje_invitacion": str(msg_admin.id) if msg_admin else "",
+                        "id_canal_inscripciones": str(signup_ch.id),
+                        "id_mensaje_evento": str(msg_signup.id),
+                        "fecha_hora_publicacion": datetime.now(ZoneInfo("UTC")).isoformat(),
+                    },
+                )
+
+                await interaction.response.edit_message(
+                    content=await tr(interaction.guild_id, "event.create.internal_published", "Evento interno publicado."),
+                    embed=None,
+                    view=None,
+                )
             else:
                 event_data["estado"] = "publicado"
                 event_data["servidores_invitados_ids"] = self.invite_ids
-                event_data["servidores_confirmados_ids"] = [
-                    str(interaction.guild_id)
-                ]
+                event_data["servidores_confirmados_ids"] = [str(interaction.guild_id)]
 
                 event = await api("create_event", event=event_data)
-                sent = 0
+                msg_signup = await send_event_post(signup_ch, event, signup=True)
+                msg_admin = await send_event_post(admin_ch, event, signup=False, manage=True) if admin_ch else None
 
-                creator_config = await config(interaction.guild_id)
-                creator_channel = (
-                    interaction.guild.get_channel(
-                        int(creator_config["id_canal_inscripciones"])
-                    )
-                    if creator_config
-                    and creator_config.get("id_canal_inscripciones")
-                    else None
+                await api(
+                    "upsert_clan_participation",
+                    participation={
+                        "id_evento": event["id_evento"],
+                        "id_servidor": str(interaction.guild_id),
+                        "nombre_servidor": interaction.guild.name,
+                        "estado_participacion": "aceptado",
+                        "id_usuario_decision": str(interaction.user.id),
+                        "id_canal_admin": str(admin_ch.id) if admin_ch else "",
+                        "id_mensaje_invitacion": str(msg_admin.id) if msg_admin else "",
+                        "id_canal_inscripciones": str(signup_ch.id),
+                        "id_mensaje_evento": str(msg_signup.id),
+                        "fecha_hora_publicacion": datetime.now(ZoneInfo("UTC")).isoformat(),
+                    },
                 )
 
-                if creator_channel:
-                    await send_event_post(creator_channel, event)
-
+                sent = 0
                 servers = await api("list_servers")
                 for server in servers:
-                    server_id = str(server["id_servidor"])
-                    if server_id not in self.invite_ids:
+                    sid = str(server["id_servidor"])
+                    if sid not in self.invite_ids:
                         continue
 
                     await api(
                         "upsert_clan_participation",
                         participation={
                             "id_evento": event["id_evento"],
-                            "id_servidor": server_id,
-                            "nombre_servidor": (
-                                server.get("nombre_clan")
-                                or server.get("nombre_servidor")
-                            ),
+                            "id_servidor": sid,
+                            "nombre_servidor": server.get("nombre_clan") or server.get("nombre_servidor"),
                             "estado_participacion": "invitado",
                         },
                     )
 
-                    guild = bot.get_guild(int(server_id))
-                    channel_id = (
-                        server.get("id_canal_admin_eventos")
-                        or server.get("id_canal_admin")
-                    )
-                    channel = (
-                        guild.get_channel(int(channel_id))
-                        if guild and channel_id
-                        else None
-                    )
-
-                    if channel:
-                        message = await send_event_post(
-                            channel,
-                            event,
-                            signup=False,
-                            invite=True,
-                        )
-
+                    guild = bot.get_guild(int(sid))
+                    cid = server.get("id_canal_admin_eventos") or server.get("id_canal_admin")
+                    ch = guild.get_channel(int(cid)) if guild and cid else None
+                    if ch:
+                        inv_msg = await send_event_post(ch, event, signup=False, invite=True)
                         await api(
                             "update_clan_participation",
                             id_evento=event["id_evento"],
-                            id_servidor=server_id,
+                            id_servidor=sid,
                             patch={
-                                "id_canal_admin": str(channel.id),
-                                "id_mensaje_invitacion": str(message.id),
+                                "id_canal_admin": str(ch.id),
+                                "id_mensaje_invitacion": str(inv_msg.id),
                             },
                         )
                         sent += 1
@@ -938,58 +1102,939 @@ class ConfirmCreate(discord.ui.View):
         except Exception as ex:
             log.exception("Error creando evento")
             await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "event.create.error",
-                    "No se pudo crear el evento: {error}",
-                    error=ex,
-                ),
+                await tr(interaction.guild_id, "event.create.error", "No se pudo crear el evento: {error}", error=ex),
                 ephemeral=True,
             )
 
-    @discord.ui.button(
-        label="Descartar",
-        style=discord.ButtonStyle.secondary,
-    )
-    async def discard(self, interaction, button):
+    @discord.ui.button(label="Descartar", style=discord.ButtonStyle.secondary)
+    async def discard(self, interaction: discord.Interaction, button):
         await interaction.response.edit_message(
-            content=await tr(
-                interaction.guild_id,
-                "event.create.discarded",
-                "Creación descartada.",
-            ),
+            content=await tr(interaction.guild_id, "event.create.discarded", "Creación descartada."),
             embed=None,
             view=None,
         )
 
 
-async def autocomplete_timezone(interaction, current):
+# ---------------------------------------------------------------------------
+# Inscripciones, Invitaciones y Gestión (Editar / Pausar / Cancelar)
+# ---------------------------------------------------------------------------
+
+class SignupModal(discord.ui.Modal):
+    def __init__(self, event_id_value, default, title, prompt, placeholder):
+        super().__init__(title=title[:45], timeout=300)
+        self.event_id_value = event_id_value
+        self.username = discord.ui.TextInput(
+            label=prompt[:45],
+            placeholder=placeholder[:100],
+            max_length=80,
+            default=default[:80],
+        )
+        self.add_item(self.username)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            event = await api("get_event", id_evento=self.event_id_value)
+            if not event or event.get("estado") != "publicado":
+                return await interaction.response.send_message(
+                    await tr(interaction.guild_id, "signup.unavailable", "Inscripciones no disponibles.", user_id=interaction.user.id),
+                    ephemeral=True,
+                )
+
+            if event.get("tipo_evento") == "entre_clanes":
+                confirmed = json.loads(event.get("servidores_confirmados_ids") or "[]")
+                if str(interaction.guild_id) not in {str(s) for s in confirmed}:
+                    return await interaction.response.send_message(
+                        await tr(interaction.guild_id, "signup.server_unconfirmed", "Este servidor todavía no confirmó su participación.", user_id=interaction.user.id),
+                        ephemeral=True,
+                    )
+
+            await api(
+                "register",
+                participant={
+                    "id_evento": self.event_id_value,
+                    "id_servidor_participante": str(interaction.guild_id),
+                    "nombre_servidor": interaction.guild.name,
+                    "nombre_usuario_juego": self.username.value.strip(),
+                    "id_usuario_discord": str(interaction.user.id),
+                    "numero_carrera": "0",
+                },
+            )
+
+            await interaction.response.send_message(
+                await tr(interaction.guild_id, "signup.confirmed", "Inscripción confirmada.", user_id=interaction.user.id),
+                view=CancelSignup(
+                    self.event_id_value,
+                    await tr(interaction.guild_id, "signup.cancel.button", "Cancelar inscripción", user_id=interaction.user.id),
+                ),
+                ephemeral=True,
+            )
+        except Exception as ex:
+            await interaction.response.send_message(
+                await tr(interaction.guild_id, "signup.error", "No se pudo inscribir: {error}", error=ex, user_id=interaction.user.id),
+                ephemeral=True,
+            )
+
+
+class SignupView(discord.ui.View):
+    def __init__(self, label="Inscribirme"):
+        super().__init__(timeout=None)
+        self.children[0].label = label[:80]
+
+    @discord.ui.button(label="Inscribirme", style=discord.ButtonStyle.success, custom_id="events:signup")
+    async def signup(self, interaction: discord.Interaction, button):
+        current_event_id = event_id(interaction.message)
+        if not current_event_id:
+            return await interaction.response.send_message(
+                await tr(interaction.guild_id, "signup.no_event_id", "No pude identificar el evento.", user_id=interaction.user.id),
+                ephemeral=True,
+            )
+
+        await interaction.response.send_modal(
+            SignupModal(
+                current_event_id,
+                interaction.user.display_name,
+                await tr(interaction.guild_id, "signup.modal.title", "Inscripción al evento", user_id=interaction.user.id),
+                await tr(interaction.guild_id, "signup.prompt.username", "Digite su nombre de usuario en el juego", user_id=interaction.user.id),
+                await tr(interaction.guild_id, "signup.prompt.username.placeholder", "Obligatorio para récords y ranking", user_id=interaction.user.id),
+            )
+        )
+
+
+class CancelSignup(discord.ui.View):
+    def __init__(self, event_id_value, label="Cancelar inscripción"):
+        super().__init__(timeout=600)
+        self.event_id_value = event_id_value
+        self.children[0].label = label[:80]
+
+    @discord.ui.button(label="Cancelar inscripción", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button):
+        await api(
+            "unregister",
+            id_evento=self.event_id_value,
+            id_usuario_discord=str(interaction.user.id),
+        )
+        await interaction.response.edit_message(
+            content=await tr(interaction.guild_id, "signup.cancelled", "Inscripción cancelada.", user_id=interaction.user.id),
+            view=None,
+        )
+
+
+class InviteView(discord.ui.View):
+    def __init__(self, accept_label="Aceptar invitación", reject_label="Rechazar invitación"):
+        super().__init__(timeout=None)
+        self.children[0].label = accept_label[:80]
+        self.children[1].label = reject_label[:80]
+
+    @discord.ui.button(label="Aceptar invitación", style=discord.ButtonStyle.success, custom_id="events:accept")
+    async def accept(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+
+        sanction = await check_server_sanction(interaction.guild_id)
+        if sanction:
+            return await interaction.response.send_message(
+                f"Este servidor tiene una sanción activa hasta <t:{int(parse_iso(sanction['fecha_hora_fin_sancion']).timestamp())}:F> y no puede aceptar ni rechazar invitaciones.",
+                ephemeral=True,
+            )
+
+        current_event_id = event_id(interaction.message)
+        try:
+            event = await api("get_event", id_evento=current_event_id)
+            if not event or event.get("estado") in ("cancelado", "finalizado", "inconcluso"):
+                return await interaction.response.send_message(
+                    await tr(interaction.guild_id, "event.not_available", "El evento ya no está disponible.", user_id=interaction.user.id),
+                    ephemeral=True,
+                )
+
+            server_cfg = await config(interaction.guild_id)
+            if not server_cfg:
+                return await interaction.response.send_message(
+                    await tr(interaction.guild_id, "invite.server_unconfigured", "Este servidor no está configurado en Events.xyz.", user_id=interaction.user.id),
+                    ephemeral=True,
+                )
+
+            confirmed = json.loads(event.get("servidores_confirmados_ids") or "[]")
+            if str(interaction.guild_id) not in map(str, confirmed):
+                confirmed.append(str(interaction.guild_id))
+
+            updated = await api(
+                "update_event",
+                id_evento=current_event_id,
+                patch={"servidores_confirmados_ids": confirmed},
+            )
+            updated["servidores_confirmados_ids"] = json.dumps(confirmed)
+
+            ch_id = server_cfg.get("id_canal_inscripciones")
+            ch = interaction.guild.get_channel(int(ch_id)) if ch_id else None
+            if not ch:
+                return await interaction.response.send_message(
+                    await tr(interaction.guild_id, "invite.signup_channel_missing", "Falta configurar Inscripciones.", user_id=interaction.user.id),
+                    ephemeral=True,
+                )
+
+            msg_pub = await send_event_post(ch, updated, signup=True)
+
+            await api(
+                "update_clan_participation",
+                id_evento=current_event_id,
+                id_servidor=str(interaction.guild_id),
+                patch={
+                    "estado_participacion": "aceptado",
+                    "id_usuario_decision": str(interaction.user.id),
+                    "id_canal_inscripciones": str(ch.id),
+                    "id_mensaje_evento": str(msg_pub.id),
+                    "fecha_hora_publicacion": datetime.now(ZoneInfo("UTC")).isoformat(),
+                },
+            )
+
+            await refresh_event_messages(updated)
+            await interaction.response.send_message(
+                await tr(interaction.guild_id, "invite.accepted", "Invitación aceptada y publicada.", user_id=interaction.user.id),
+                ephemeral=True,
+            )
+        except Exception as ex:
+            await interaction.response.send_message(
+                await tr(interaction.guild_id, "invite.accept.error", "No se pudo aceptar: {error}", error=ex, user_id=interaction.user.id),
+                ephemeral=True,
+            )
+
+    @discord.ui.button(label="Rechazar invitación", style=discord.ButtonStyle.danger, custom_id="events:reject")
+    async def reject(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+
+        sanction = await check_server_sanction(interaction.guild_id)
+        if sanction:
+            return await interaction.response.send_message(
+                "Este servidor tiene una sanción activa y no puede aceptar ni rechazar invitaciones.",
+                ephemeral=True,
+            )
+
+        current_event_id = event_id(interaction.message)
+        try:
+            await api(
+                "update_clan_participation",
+                id_evento=current_event_id,
+                id_servidor=str(interaction.guild_id),
+                patch={
+                    "estado_participacion": "rechazado",
+                    "id_usuario_decision": str(interaction.user.id),
+                },
+            )
+            await interaction.response.send_message(
+                await tr(interaction.guild_id, "invite.rejected", "Invitación rechazada para este servidor.", user_id=interaction.user.id),
+                ephemeral=True,
+            )
+        except Exception as ex:
+            await interaction.response.send_message(
+                await tr(interaction.guild_id, "invite.reject.error", "No se pudo guardar el rechazo: {error}", error=ex, user_id=interaction.user.id),
+                ephemeral=True,
+            )
+
+
+class EditEventModal(discord.ui.Modal, title="Editar evento"):
+    def __init__(self, event_obj):
+        super().__init__(timeout=300)
+        self.event_obj = event_obj
+        self.nombre = discord.ui.TextInput(label="Nombre del evento", default=str(event_obj.get("nombre_evento") or "")[:100], max_length=100)
+        self.inicio = discord.ui.TextInput(label="Inicio (AAAA-MM-DD HH:MM)", default=str(event_obj.get("fecha_hora_inicio") or "")[:25], max_length=30)
+        self.cierre = discord.ui.TextInput(label="Cierre inscripciones (AAAA-MM-DD HH:MM)", default=str(event_obj.get("fecha_hora_cierre_inscripciones") or "")[:25], max_length=30)
+        self.vueltas = discord.ui.TextInput(label="Vueltas (o No aplica)", default=str(event_obj.get("cantidad_vueltas") or "No aplica")[:25], max_length=25)
+        self.descripcion = discord.ui.TextInput(label="Descripción", style=discord.TextStyle.paragraph, default=str(event_obj.get("descripcion") or "")[:1000], max_length=1500, required=False)
+        for item in (self.nombre, self.inicio, self.cierre, self.vueltas, self.descripcion):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            tz_name = self.event_obj.get("zona_horaria_creador") or "UTC"
+            start_dt = parse_user_datetime(self.inicio.value, tz_name)
+            cutoff_dt = parse_user_datetime(self.cierre.value, tz_name)
+            if cutoff_dt >= start_dt:
+                return await interaction.response.send_message("El cierre debe ser anterior al inicio.", ephemeral=True)
+
+            updated = await api(
+                "update_event",
+                id_evento=self.event_obj["id_evento"],
+                patch={
+                    "nombre_evento": self.nombre.value.strip(),
+                    "fecha_hora_inicio": start_dt.isoformat(),
+                    "fecha_hora_cierre_inscripciones": cutoff_dt.isoformat(),
+                    "cantidad_vueltas": self.vueltas.value.strip() or "No aplica",
+                    "descripcion": self.descripcion.value.strip(),
+                },
+            )
+            await refresh_event_messages(updated, updated_banner=True)
+            await interaction.response.send_message("Evento actualizado en los canales publicados.", ephemeral=True)
+        except Exception as ex:
+            await interaction.response.send_message(f"Error al editar: {ex}", ephemeral=True)
+
+
+class ConfirmCancelEventView(discord.ui.View):
+    def __init__(self, event_obj):
+        super().__init__(timeout=120)
+        self.event_obj = event_obj
+
+    @discord.ui.button(label="Sí, cancelar definitivamente", style=discord.ButtonStyle.danger)
+    async def confirm_cancel(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+        eid = self.event_obj["id_evento"]
+        start_dt = parse_iso(self.event_obj.get("fecha_hora_inicio"))
+        if start_dt and start_dt <= datetime.now(start_dt.tzinfo):
+            return await interaction.response.edit_message(
+                content="No se puede cancelar un evento que ya comenzó.",
+                view=None,
+            )
+
+        parts = await api("list_clan_participations", id_evento=eid)
+        for p in parts or []:
+            guild = bot.get_guild(int(p["id_servidor"]))
+            if not guild:
+                continue
+            for ch_key, msg_key in [
+                ("id_canal_inscripciones", "id_mensaje_evento"),
+                ("id_canal_admin", "id_mensaje_invitacion"),
+            ]:
+                if p.get(ch_key) and p.get(msg_key):
+                    ch = guild.get_channel(int(p[ch_key]))
+                    if ch:
+                        try:
+                            msg = await ch.fetch_message(int(p[msg_key]))
+                            await msg.delete()
+                        except Exception:
+                            pass
+
+        await api("delete_event", id_evento=eid)
+        await interaction.response.edit_message(content="Evento cancelado y eliminado.", view=None)
+        if interaction.channel:
+            await interaction.channel.send(
+                f"🗑️ {interaction.user.mention} canceló el evento **{self.event_obj.get('nombre_evento')}**."
+            )
+
+    @discord.ui.button(label="Volver", style=discord.ButtonStyle.secondary)
+    async def abort(self, interaction: discord.Interaction, button):
+        await interaction.response.edit_message(content="Cancelación abortada.", view=None)
+
+
+class EventManageView(discord.ui.View):
+    def __init__(self, paused=False):
+        super().__init__(timeout=None)
+        self.children[1].label = "Reanudar" if paused else "Pausar"
+
+    @discord.ui.button(label="Editar", style=discord.ButtonStyle.primary, custom_id="events:manage:edit")
+    async def edit_btn(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+        eid = event_id(interaction.message)
+        ev = await api("get_event", id_evento=eid)
+        if not ev:
+            return await interaction.response.send_message("Evento no encontrado.", ephemeral=True)
+        await interaction.response.send_modal(EditEventModal(ev))
+
+    @discord.ui.button(label="Pausar", style=discord.ButtonStyle.secondary, custom_id="events:manage:pause")
+    async def pause_btn(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+        eid = event_id(interaction.message)
+        ev = await api("get_event", id_evento=eid)
+        if not ev:
+            return await interaction.response.send_message("Evento no encontrado.", ephemeral=True)
+        new_state = "publicado" if ev.get("estado") == "pausado" else "pausado"
+        updated = await api("update_event", id_evento=eid, patch={"estado": new_state})
+        await refresh_event_messages(updated)
+        await interaction.response.send_message(
+            f"Estado del evento actualizado a **{new_state}**.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Cancelar evento", style=discord.ButtonStyle.danger, custom_id="events:manage:cancel")
+    async def cancel_btn(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+        eid = event_id(interaction.message)
+        ev = await api("get_event", id_evento=eid)
+        if not ev:
+            return await interaction.response.send_message("Evento no encontrado.", ephemeral=True)
+        start_dt = parse_iso(ev.get("fecha_hora_inicio"))
+        if start_dt and start_dt <= datetime.now(start_dt.tzinfo):
+            return await interaction.response.send_message(
+                "No se puede cancelar un evento que ya comenzó.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            f"¿Confirmas que deseas cancelar **{ev.get('nombre_evento')}**? Se borrarán las publicaciones en todos los servidores.",
+            view=ConfirmCancelEventView(ev),
+            ephemeral=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Registro de resultados por imagen estilo RedList (en canal Administrar Eventos)
+# ---------------------------------------------------------------------------
+
+class ResultScoreModal(discord.ui.Modal):
+    def __init__(self, event_obj, participant_row, race_num, image_url, drift=False):
+        super().__init__(title=f"Carrera #{race_num} — {participant_row.get('nombre_usuario_juego', '')}"[:45], timeout=300)
+        self.event_obj = event_obj
+        self.participant_row = participant_row
+        self.race_num = race_num
+        self.image_url = image_url
+        self.drift = drift
+
+        if drift:
+            self.drift_pts = discord.ui.TextInput(
+                label="Puntuación de Drift (solo números)",
+                placeholder="Ejemplo: 125000",
+                max_length=15,
+            )
+            self.add_item(self.drift_pts)
+        else:
+            self.mins = discord.ui.TextInput(label="Minutos", placeholder="0", max_length=3)
+            self.secs = discord.ui.TextInput(label="Segundos (0-59)", placeholder="00", max_length=2)
+            self.cents = discord.ui.TextInput(label="Centésimas (0-99)", placeholder="00", max_length=2)
+            self.add_item(self.mins)
+            self.add_item(self.secs)
+            self.add_item(self.cents)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            payload = {
+                "id_evento": self.event_obj["id_evento"],
+                "id_servidor_participante": str(self.participant_row.get("id_servidor_participante") or interaction.guild_id),
+                "nombre_servidor": self.participant_row.get("nombre_servidor") or interaction.guild.name,
+                "nombre_usuario_juego": self.participant_row.get("nombre_usuario_juego") or "",
+                "id_usuario_discord": str(self.participant_row["id_usuario_discord"]),
+                "fecha_hora_inscripcion": self.participant_row.get("fecha_hora_inscripcion") or "",
+                "numero_carrera": str(self.race_num),
+                "url_imagen_respaldo": self.image_url,
+                "estatus": "Conforme",
+                "id_usuario_registro": str(interaction.user.id),
+            }
+
+            if self.drift:
+                raw = re.sub(r"\D", "", self.drift_pts.value)
+                if not raw:
+                    return await interaction.response.send_message("Ingresa un puntaje numérico válido.", ephemeral=True)
+                payload["puntaje_drift"] = int(raw)
+                payload["minutos"] = ""
+                payload["segundos"] = ""
+                payload["centesimas"] = ""
+            else:
+                m = int(self.mins.value.strip() or 0)
+                s = int(self.secs.value.strip() or 0)
+                c = int(self.cents.value.strip() or 0)
+                if m < 0 or not (0 <= s <= 59) or not (0 <= c <= 99):
+                    return await interaction.response.send_message("Verifica rangos: Segundos (0-59), Centésimas (0-99).", ephemeral=True)
+                payload["minutos"] = m
+                payload["segundos"] = s
+                payload["centesimas"] = c
+                payload["puntaje_drift"] = ""
+
+            await api("save_result", result=payload)
+            await interaction.response.edit_message(
+                content=(
+                    f"✅ Resultado guardado para **{payload['nombre_usuario_juego']}** "
+                    f"(Carrera #{self.race_num}): **{format_result_value(payload, drift=self.drift)}**."
+                ),
+                view=ResultActionView(self.event_obj, self.image_url, race_num=self.race_num),
+            )
+        except Exception as ex:
+            await interaction.response.send_message(f"Error guardando resultado: {ex}", ephemeral=True)
+
+
+class ParticipantSelect(discord.ui.Select):
+    def __init__(self, event_obj, participants, race_num, image_url, action_mode, page=0):
+        self.event_obj = event_obj
+        self.participants = participants
+        self.race_num = race_num
+        self.image_url = image_url
+        self.action_mode = action_mode
+
+        opts = [
+            discord.SelectOption(
+                label=f"{p.get('nombre_usuario_juego', 'Jugador')}"[:100],
+                value=str(p["id_usuario_discord"]),
+                description=f"Clan: {p.get('nombre_servidor', '')}"[:100],
+            )
+            for p in participants[:25]
+        ]
+        super().__init__(placeholder="Elige un participante inscrito...", min_values=1, max_values=1, options=opts)
+
+    async def callback(self, interaction: discord.Interaction):
+        uid = self.values[0]
+        p_row = next((p for p in self.participants if str(p["id_usuario_discord"]) == uid), None)
+        if not p_row:
+            return await interaction.response.send_message("Participante no encontrado.", ephemeral=True)
+
+        if self.action_mode == "Conforme":
+            drift = is_drift_mode(self.event_obj.get("modalidad"))
+            return await interaction.response.send_modal(
+                ResultScoreModal(self.event_obj, p_row, self.race_num, self.image_url, drift=drift)
+            )
+
+        await api(
+            "save_result",
+            result={
+                "id_evento": self.event_obj["id_evento"],
+                "id_servidor_participante": str(p_row.get("id_servidor_participante") or interaction.guild_id),
+                "nombre_servidor": p_row.get("nombre_servidor") or interaction.guild.name,
+                "nombre_usuario_juego": p_row.get("nombre_usuario_juego") or "",
+                "id_usuario_discord": str(p_row["id_usuario_discord"]),
+                "fecha_hora_inscripcion": p_row.get("fecha_hora_inscripcion") or "",
+                "numero_carrera": str(self.race_num),
+                "url_imagen_respaldo": self.image_url,
+                "estatus": self.action_mode,
+                "id_usuario_registro": str(interaction.user.id),
+            },
+        )
+        await interaction.response.edit_message(
+            content=f"Marcado como **{self.action_mode}**: **{p_row.get('nombre_usuario_juego')}** (Carrera #{self.race_num}).",
+            view=ResultActionView(self.event_obj, self.image_url, race_num=self.race_num),
+        )
+
+
+class ResultActionView(discord.ui.View):
+    def __init__(self, event_obj, image_url, race_num=1):
+        super().__init__(timeout=600)
+        self.event_obj = event_obj
+        self.image_url = image_url
+        self.race_num = race_num
+
+    async def _open_participant_picker(self, interaction: discord.Interaction, mode: str):
+        rows = await api("list_participants", id_evento=self.event_obj["id_evento"])
+        # Deduplicar inscritos base
+        unique_p = {}
+        for r in rows or []:
+            uid = str(r.get("id_usuario_discord") or "")
+            if uid and uid not in unique_p:
+                unique_p[uid] = r
+        plist = list(unique_p.values())
+        if not plist:
+            return await interaction.response.send_message("No hay participantes inscritos en este evento.", ephemeral=True)
+
+        view = discord.ui.View(timeout=300)
+        view.add_item(ParticipantSelect(self.event_obj, plist, self.race_num, self.image_url, mode))
+        await interaction.response.edit_message(
+            content=f"**{self.event_obj.get('nombre_evento')}** · Carrera **#{self.race_num}** · Acción: **{mode}**",
+            view=view,
+        )
+
+    @discord.ui.button(label="Conforme (Registrar marca)", style=discord.ButtonStyle.success)
+    async def btn_ok(self, interaction: discord.Interaction, button):
+        await self._open_participant_picker(interaction, "Conforme")
+
+    @discord.ui.button(label="Descalificado", style=discord.ButtonStyle.danger)
+    async def btn_dq(self, interaction: discord.Interaction, button):
+        await self._open_participant_picker(interaction, "Descalificado")
+
+    @discord.ui.button(label="No asistió", style=discord.ButtonStyle.secondary)
+    async def btn_noshow(self, interaction: discord.Interaction, button):
+        await self._open_participant_picker(interaction, "No asistió")
+
+    @discord.ui.button(label="Siguiente carrera (+1)", style=discord.ButtonStyle.primary)
+    async def btn_next_race(self, interaction: discord.Interaction, button):
+        self.race_num += 1
+        await interaction.response.edit_message(
+            content=f"**{self.event_obj.get('nombre_evento')}** — Ahora registrando **Carrera #{self.race_num}**:",
+            view=self,
+        )
+
+    @discord.ui.button(label="Publicar resultados finales", style=discord.ButtonStyle.primary)
+    async def btn_publish(self, interaction: discord.Interaction, button):
+        await publish_event_results(interaction, self.event_obj)
+
+
+class EventForResultSelect(discord.ui.Select):
+    def __init__(self, events, image_url):
+        self.events = events
+        self.image_url = image_url
+        opts = [
+            discord.SelectOption(
+                label=f"{e.get('nombre_evento', 'Evento')}"[:100],
+                value=str(e["id_evento"]),
+                description=f"{e.get('modalidad', '')} · {e.get('mapa', '')} ({e.get('juego', '')})"[:100],
+            )
+            for e in events[:25]
+        ]
+        super().__init__(placeholder="Selecciona el evento de esta captura...", min_values=1, max_values=1, options=opts)
+
+    async def callback(self, interaction: discord.Interaction):
+        eid = self.values[0]
+        ev = next((e for e in self.events if str(e["id_evento"]) == eid), None)
+        if not ev:
+            return await interaction.response.send_message("Evento no encontrado.", ephemeral=True)
+        await interaction.response.edit_message(
+            content=f"**{ev.get('nombre_evento')}** ({ev.get('modalidad')} · {ev.get('mapa')}) — **Carrera #1**:",
+            view=ResultActionView(ev, self.image_url, race_num=1),
+        )
+
+
+class StartResultCaptureView(discord.ui.View):
+    def __init__(self, author_id, image_url):
+        super().__init__(timeout=900)
+        self.author_id = author_id
+        self.image_url = image_url
+
+    @discord.ui.button(label="🏁 Iniciar registro de resultados", style=discord.ButtonStyle.primary)
+    async def start(self, interaction: discord.Interaction, button):
+        if not await is_event_admin(interaction):
+            return
+        events = await api("list_events")
+        active_events = [
+            e for e in (events or [])
+            if e.get("estado") in ("publicado", "activo", "pausado")
+            and (
+                str(e.get("id_servidor_creador")) == str(interaction.guild_id)
+                or str(interaction.guild_id) in str(e.get("servidores_confirmados_ids") or "")
+            )
+        ]
+        if not active_events:
+            return await interaction.response.send_message(
+                "No hay eventos activos pendientes de resultados en este servidor.",
+                ephemeral=True,
+            )
+        view = discord.ui.View(timeout=300)
+        view.add_item(EventForResultSelect(active_events, self.image_url))
+        await interaction.response.send_message(
+            "Selecciona el evento correspondiente a esta captura:",
+            view=view,
+            ephemeral=True,
+        )
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+
+    # Disparador estilo RedList al subir imagen en ⚙️ Administrar Eventos
+    if message.channel.name == ADMIN and message.attachments:
+        images = [
+            att for att in message.attachments
+            if (att.content_type or "").startswith("image/")
+            or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+        ]
+        if images:
+            await message.reply(
+                f"{message.author.mention}, usa el botón para iniciar el registro de resultados de esta captura.",
+                view=StartResultCaptureView(message.author.id, images[0].url),
+                mention_author=False,
+            )
+
+    await bot.process_commands(message)
+
+
+class ShowMoreRankingView(discord.ui.View):
+    def __init__(self, title, lines):
+        super().__init__(timeout=3600)
+        self.title = title
+        self.lines = lines
+
+    @discord.ui.button(label="Ver más", style=discord.ButtonStyle.secondary)
+    async def show_more(self, interaction: discord.Interaction, button):
+        text = f"**{self.title}**\n" + "\n".join(self.lines)
+        await interaction.response.send_message(text[:1950], ephemeral=True)
+
+
+async def publish_event_results(interaction: discord.Interaction, event_obj):
+    eid = event_obj["id_evento"]
+    rows = await api("list_participants", id_evento=eid)
+    drift = is_drift_mode(event_obj.get("modalidad"))
+    race_rankings, general_list = compute_standings(rows or [], drift=drift)
+
+    # Persistir puestos calculados
+    for race_num, r_list in race_rankings.items():
+        for r in r_list:
+            await api("save_result", result={**r, "numero_carrera": str(race_num)})
+
+    winners = [g["nombre_usuario_juego"] for g in general_list if g.get("puesto_general") == 1]
+    winner_servers = list({g["nombre_servidor"] for g in general_list if g.get("puesto_general") == 1 and g.get("nombre_servidor")})
+
+    now_iso = datetime.now(ZoneInfo("UTC")).isoformat()
+    updated_ev = await api(
+        "update_event",
+        id_evento=eid,
+        patch={
+            "estado": "finalizado",
+            "estado_final": "completado",
+            "fecha_hora_publicacion_resultados": now_iso,
+            "fecha_hora_cierre": now_iso,
+            "puestos_ganadores": winners,
+            "servidores_ganadores": winner_servers,
+            "servidor_responsable_resultados": str(interaction.guild_id),
+            "id_usuario_responsable_resultados": str(interaction.user.id),
+        },
+    )
+
+    parts = await api("list_clan_participations", id_evento=eid)
+    for p in parts or []:
+        guild = bot.get_guild(int(p["id_servidor"]))
+        if not guild or not p.get("id_canal_inscripciones"):
+            continue
+        ch = guild.get_channel(int(p["id_canal_inscripciones"]))
+        if not ch:
+            continue
+
+        embed = discord.Embed(
+            title=f"🏆 Resultados — {event_obj.get('nombre_evento')}",
+            description=f"**{event_obj.get('modalidad')}** · {event_obj.get('mapa')} ({event_obj.get('juego')})",
+            color=0x2A9D8F,
+        )
+
+        for race_num, r_list in race_rankings.items():
+            top5 = [
+                f"`#{i+1}` **{r['nombre_usuario_juego']}** ({r.get('nombre_servidor', '')}) — {format_result_value(r, drift=drift)}"
+                for i, r in enumerate(r_list[:5])
+            ]
+            embed.add_field(
+                name=f"Carrera #{race_num}",
+                value="\n".join(top5) or "Sin registros",
+                inline=False,
+            )
+
+        gen_lines = [
+            f"`#{g['puesto_general'] or '-'}` **{g['nombre_usuario_juego']}** ({g.get('nombre_servidor', '')}) — {format_result_value(g, drift=drift)}"
+            for g in general_list
+        ]
+        embed.add_field(
+            name="Ranking General",
+            value="\n".join(gen_lines[:10]) or "Sin participantes",
+            inline=False,
+        )
+
+        view = ShowMoreRankingView(f"Ranking completo — {event_obj.get('nombre_evento')}", gen_lines) if len(gen_lines) > 10 else None
+        msg_res = await ch.send(embed=embed, view=view)
+        await api(
+            "update_clan_participation",
+            id_evento=eid,
+            id_servidor=str(p["id_servidor"]),
+            patch={"id_mensaje_resultados": str(msg_res.id), "estado_responsabilidad": "cumplida"},
+        )
+
+    await interaction.response.edit_message(
+        content="🏆 Resultados publicados en los canales de inscripciones.",
+        view=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Temporizadores, Adopción y Rescate (persistidos en Google Sheets)
+# ---------------------------------------------------------------------------
+
+class RescueOfferView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="🆘 Asumir registro de resultados (30 min)", style=discord.ButtonStyle.danger, custom_id="events:rescue:claim")
+    async def claim_rescue(self, interaction: discord.Interaction, button):
+        eid = event_id(interaction.message)
+        if not eid:
+            return await interaction.response.send_message("No se pudo identificar el evento.", ephemeral=True)
+
+        ev = await api("get_event", id_evento=eid)
+        if not ev or ev.get("estado") in ("finalizado", "cancelado", "inconcluso"):
+            return await interaction.response.send_message("Este evento ya fue cerrado.", ephemeral=True)
+
+        guild = interaction.guild
+        role_name = f"{RESCUE_ROLE_PREFIX} ({eid[:6]})"
+        rescue_role = discord.utils.get(guild.roles, name=role_name)
+        if not rescue_role:
+            rescue_role = await guild.create_role(name=role_name, reason="Permiso temporal de rescate Events.xyz")
+
+        admin_ch = discord.utils.get(guild.text_channels, name=ADMIN)
+        if admin_ch:
+            await admin_ch.set_permissions(rescue_role, view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
+
+        await interaction.user.add_roles(rescue_role, reason="Rescate de resultados por 30 minutos")
+        deadline = (datetime.now(ZoneInfo("UTC")) + timedelta(minutes=30)).isoformat()
+
+        await api(
+            "update_event",
+            id_evento=eid,
+            patch={
+                "estado": "rescate_en_curso",
+                "fecha_hora_limite_resultados": deadline,
+                "servidor_responsable_resultados": str(guild.id),
+                "id_usuario_responsable_resultados": str(interaction.user.id),
+            },
+        )
+        await interaction.response.send_message(
+            f"✅ {interaction.user.mention} asumió el rescate. Tienes permiso temporal en {admin_ch.mention if admin_ch else ADMIN} durante **30 minutos**.",
+        )
+
+
+@tasks.loop(minutes=5)
+async def lifecycle_loop():
+    try:
+        events = await api("list_events")
+        now = datetime.now(ZoneInfo("UTC"))
+        for ev in events or []:
+            estado = str(ev.get("estado") or "")
+            eid = ev.get("id_evento")
+            start_dt = parse_iso(ev.get("fecha_hora_inicio"))
+            if not start_dt or not eid:
+                continue
+
+            # Verificar vencimiento de rescate (30 min) -> inconcluso + sanción 7 días
+            if estado == "rescate_en_curso":
+                lim = parse_iso(ev.get("fecha_hora_limite_resultados"))
+                if lim and now >= lim:
+                    await api(
+                        "update_event",
+                        id_evento=eid,
+                        patch={"estado": "inconcluso", "estado_final": "inconcluso"},
+                    )
+                    creator_sid = str(ev.get("id_servidor_creador") or "")
+                    if creator_sid:
+                        await api(
+                            "upsert_record",
+                            record={
+                                "tipo_registro": "sancion",
+                                "id_servidor": creator_sid,
+                                "id_evento_origen": eid,
+                                "estado": "activa",
+                                "fecha_hora_inicio_sancion": now.isoformat(),
+                                "fecha_hora_fin_sancion": (now + timedelta(days=7)).isoformat(),
+                                "observaciones": "Evento inconcluso tras vencer plazo de rescate.",
+                            },
+                        )
+            # A las 5 horas del inicio sin resultados -> ofrecer rescate en Inscripciones si sigue publicado
+            elif estado in ("publicado", "activo") and now >= start_dt + timedelta(hours=6):
+                await api(
+                    "update_event",
+                    id_evento=eid,
+                    patch={
+                        "estado": "rescate_disponible",
+                        "fecha_hora_limite_resultados": (now + timedelta(minutes=30)).isoformat(),
+                    },
+                )
+                parts = await api("list_clan_participations", id_evento=eid)
+                for p in parts or []:
+                    guild = bot.get_guild(int(p["id_servidor"]))
+                    if not guild or not p.get("id_canal_inscripciones"):
+                        continue
+                    ch = guild.get_channel(int(p["id_canal_inscripciones"]))
+                    if ch:
+                        emb = discord.Embed(
+                            title=f"🆘 Solicitud de rescate — {ev.get('nombre_evento')}",
+                            description="Los resultados no fueron publicados a tiempo. Cualquier participante puede asumir el registro con permiso temporal por **30 minutos**.",
+                            color=0xE76F51,
+                        )
+                        emb.set_footer(text=f"event_id:{eid}")
+                        await ch.send(embed=emb, view=RescueOfferView())
+    except Exception:
+        log.exception("Error en ciclo de vida de eventos")
+
+
+# ---------------------------------------------------------------------------
+# Comandos Slash
+# ---------------------------------------------------------------------------
+
+async def autocomplete_timezone(interaction: discord.Interaction, current: str):
     query = (current or "").casefold()
-    matches = sorted(
-        zone
-        for zone in available_timezones()
-        if query in zone.casefold()
-    )[:25]
+    zones = sorted(available_timezones())
+    if query:
+        starts = [z for z in zones if z.casefold().startswith(query)]
+        contains = [z for z in zones if query in z.casefold() and z not in starts]
+        matches = (starts + contains)[:25]
+    else:
+        common = [
+            "UTC",
+            "America/Santiago",
+            "America/Argentina/Buenos_Aires",
+            "America/Bogota",
+            "America/Lima",
+            "America/Mexico_City",
+            "America/Sao_Paulo",
+            "America/New_York",
+            "America/Los_Angeles",
+            "Europe/Madrid",
+            "Europe/London",
+            "Europe/Bucharest",
+            "Europe/Moscow",
+        ]
+        matches = [z for z in common if z in zones][:25]
 
-    return [
-        app_commands.Choice(name=zone, value=zone)
-        for zone in matches
+    return [app_commands.Choice(name=z, value=z) for z in matches]
+
+
+async def autocomplete_event_type(interaction: discord.Interaction, current: str):
+    options = [
+        ("interno", "event.type.internal", "Evento Interno"),
+        ("entre_clanes", "event.type.clans", "Evento Entre Clanes"),
     ]
+    choices = []
+    query = (current or "").casefold()
+    for value, key, fallback in options:
+        label = await tr(
+            interaction.guild_id,
+            key,
+            fallback,
+            user_id=interaction.user.id,
+            locale=interaction.locale,
+        )
+        if not query or query in label.casefold():
+            choices.append(app_commands.Choice(name=label[:100], value=value))
+    return choices
 
 
-@bot.tree.command(
-    name="configurar-app",
-    description="Crea categoría, canales y rol de Events.xyz",
+async def autocomplete_history_filter(interaction: discord.Interaction, current: str):
+    options = [
+        ("general", "history.filter.general", "General"),
+        ("servidor", "history.filter.server", "Servidor"),
+        ("modalidad", "history.filter.mode", "Modalidad"),
+        ("fechas", "history.filter.dates", "Fechas"),
+    ]
+    choices = []
+    query = (current or "").casefold()
+    for value, key, fallback in options:
+        label = await tr(
+            interaction.guild_id,
+            key,
+            fallback,
+            user_id=interaction.user.id,
+            locale=interaction.locale,
+        )
+        if not query or query in label.casefold():
+            choices.append(app_commands.Choice(name=label[:100], value=value))
+    return choices
+
+
+@bot.tree.command(name="idioma", description="Configura tu idioma individual para Events.xyz")
+@app_commands.choices(
+    idioma=[app_commands.Choice(name=name, value=code) for name, code in LANGUAGE_CHOICES]
 )
+async def set_user_language(interaction: discord.Interaction, idioma: app_commands.Choice[str]):
+    uid = str(interaction.user.id)
+    await api(
+        "upsert_record",
+        record={
+            "id_registro": f"LANG-{uid}",
+            "tipo_registro": "idioma_usuario",
+            "id_servidor": str(interaction.guild_id or ""),
+            "id_usuario_discord": uid,
+            "nombre_usuario_juego": interaction.user.name,
+            "valor_premio": idioma.value,
+            "estado": "activo",
+            "observaciones": "Idioma individual del usuario",
+        },
+    )
+    user_lang_cache[uid] = (asyncio.get_running_loop().time() + CACHE_SECONDS, idioma.value)
+    await interaction.response.send_message(
+        await tr(
+            interaction.guild_id,
+            "language.saved",
+            f"Idioma individual guardado: **{idioma.name}**.",
+            lang=idioma.value,
+        ),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="configurar-app", description="Crea categoría, canales y rol de Events.xyz")
 @app_commands.guild_only()
 @app_commands.choices(
-    idioma=[
-        app_commands.Choice(name="Español", value="es"),
-        app_commands.Choice(name="English", value="en"),
-        app_commands.Choice(name="Русский", value="ru"),
-        app_commands.Choice(name="Português (Brasil)", value="pt_br"),
-        app_commands.Choice(name="Română", value="ro"),
-    ]
+    idioma=[app_commands.Choice(name=name, value=code) for name, code in LANGUAGE_CHOICES]
 )
 @app_commands.autocomplete(zona_horaria=autocomplete_timezone)
 async def configure(
@@ -999,24 +2044,14 @@ async def configure(
 ):
     if not interaction.user.guild_permissions.manage_guild:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "admin.manage_server.required",
-                "Solo alguien con el permiso Gestionar servidor "
-                "puede configurar la app.",
-            ),
+            await tr(interaction.guild_id, "admin.manage_server.required", "Solo alguien con el permiso Gestionar servidor puede configurar la app.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    try:
-        ZoneInfo(zona_horaria)
-    except ZoneInfoNotFoundError:
+    resolved_tz = resolve_timezone(zona_horaria)
+    if not resolved_tz:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "timezone.invalid",
-                "Zona horaria no válida. Elige una zona de la lista.",
-            ),
+            await tr(interaction.guild_id, "timezone.invalid", "Zona horaria no válida. Elige una zona de la lista o usa formato America/Santiago / UTC-3.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
@@ -1025,20 +2060,14 @@ async def configure(
 
     role = discord.utils.get(guild.roles, name=ADMIN_ROLE)
     if not role:
-        role = await guild.create_role(
-            name=ADMIN_ROLE,
-            reason="Events.xyz",
-        )
+        role = await guild.create_role(name=ADMIN_ROLE, reason="Events.xyz")
 
     category = discord.utils.get(guild.categories, name=CATEGORY)
     if not category:
         category = await guild.create_category(
             CATEGORY,
             overwrites={
-                guild.default_role: discord.PermissionOverwrite(
-                    view_channel=True,
-                    read_message_history=True,
-                )
+                guild.default_role: discord.PermissionOverwrite(view_channel=True, read_message_history=True)
             },
         )
 
@@ -1046,92 +2075,25 @@ async def configure(
     everyone = guild.default_role
 
     admin_overwrites = {
-        everyone: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=False,
-        ),
-        role: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=True,
-        ),
-        bot_member: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=True,
-            manage_messages=True,
-        ),
+        everyone: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False),
+        role: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True, attach_files=True),
+        bot_member: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True, manage_messages=True),
     }
-
     info_overwrites = {
-        everyone: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=False,
-        ),
-        bot_member: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=True,
-        ),
+        everyone: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False),
+        bot_member: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True),
     }
-
     signup_overwrites = {
-        everyone: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=True,
-            embed_links=True,
-        ),
-        bot_member: discord.PermissionOverwrite(
-            view_channel=True,
-            read_message_history=True,
-            send_messages=True,
-            manage_messages=True,
-            embed_links=True,
-        ),
+        everyone: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True, embed_links=True),
+        bot_member: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True, manage_messages=True, embed_links=True),
     }
 
-    info_channel = discord.utils.get(
-        category.text_channels,
-        name=INFO,
-    ) or await guild.create_text_channel(
-        INFO,
-        category=category,
-        overwrites=info_overwrites,
-    )
+    info_channel = discord.utils.get(category.text_channels, name=INFO) or await guild.create_text_channel(INFO, category=category, overwrites=info_overwrites)
+    admin_topic = await tr(guild.id, "info.admin.commands", "Comandos: /evento, /add-admin, /null-admin, /zona-horaria e /idioma.", lang=idioma.value)
+    signup_topic = await tr(guild.id, "info.signup.purpose", "Inscripciones públicas, /historial-events e /idioma.", lang=idioma.value)
 
-    admin_topic = await tr(
-        guild.id,
-        "info.admin.commands",
-        "Comandos: /evento, /add-admin, /null-admin y /zona-horaria.",
-    )
-    signup_topic = await tr(
-        guild.id,
-        "info.signup.purpose",
-        "Inscripciones públicas y /historial-events.",
-    )
-
-    admin_channel = discord.utils.get(
-        category.text_channels,
-        name=ADMIN,
-    ) or await guild.create_text_channel(
-        ADMIN,
-        category=category,
-        overwrites=admin_overwrites,
-        topic=admin_topic,
-    )
-
-    signup_channel = discord.utils.get(
-        category.text_channels,
-        name=SIGNUPS,
-    ) or await guild.create_text_channel(
-        SIGNUPS,
-        category=category,
-        overwrites=signup_overwrites,
-        topic=signup_topic,
-    )
+    admin_channel = discord.utils.get(category.text_channels, name=ADMIN) or await guild.create_text_channel(ADMIN, category=category, overwrites=admin_overwrites, topic=admin_topic)
+    signup_channel = discord.utils.get(category.text_channels, name=SIGNUPS) or await guild.create_text_channel(SIGNUPS, category=category, overwrites=signup_overwrites, topic=signup_topic)
 
     await api(
         "upsert_server",
@@ -1139,7 +2101,7 @@ async def configure(
             "id_servidor": str(guild.id),
             "nombre_servidor": guild.name,
             "nombre_clan": guild.name,
-            "zona_horaria": zona_horaria,
+            "zona_horaria": resolved_tz,
             "idioma": idioma.value,
             "id_categoria_eventos": str(category.id),
             "id_canal_admin_eventos": str(admin_channel.id),
@@ -1152,130 +2114,40 @@ async def configure(
             "activo": True,
         },
     )
-
     server_cache.pop(str(guild.id), None)
 
-    await admin_channel.edit(
-        topic=await tr(
-            guild.id,
-            "info.admin.commands",
-            "Comandos: /evento, /add-admin, /null-admin y /zona-horaria.",
-        )
-    )
-    await signup_channel.edit(
-        topic=await tr(
-            guild.id,
-            "info.signup.purpose",
-            "Inscripciones públicas y /historial-events.",
-        )
-    )
+    await admin_channel.edit(topic=admin_topic)
+    await signup_channel.edit(topic=signup_topic)
 
-    await info_channel.send(
-        await tr(
-            guild.id,
-            "setup.permissions.notice",
-            "Ya puedes quitarle a esta app el permiso de "
-            "**GESTIONAR CANALES** cuando termine de crear los canales "
-            "(opcional). Conserva **GESTIONAR ROLES**.",
-        )
-    )
-    await info_channel.send(
-        await tr(
-            guild.id,
-            "setup.roles.hierarchy",
-            "El bot necesita conservar la jerarquía adecuada sobre "
-            "el rol **Admin Eventos**.",
-        )
-    )
+    await info_channel.send(await tr(guild.id, "setup.permissions.notice", "Ya puedes quitarle a esta app el permiso de **GESTIONAR CANALES** cuando termine de crear los canales (opcional). Conserva **GESTIONAR ROLES**.", lang=idioma.value))
+    await info_channel.send(await tr(guild.id, "setup.roles.hierarchy", "El bot necesita conservar la jerarquía adecuada sobre el rol **Admin Eventos**.", lang=idioma.value))
 
     admin_info = (
-        "**"
-        + await tr(guild.id, "info.admin.title", "⚙️ Administrar Eventos")
-        + "**\n"
-        + await tr(
-            guild.id,
-            "info.admin.purpose",
-            "En este canal se crean, editan, pausan o cancelan eventos; "
-            "también se aceptan o rechazan invitaciones y se registran resultados.",
-        )
-        + "\n"
-        + await tr(
-            guild.id,
-            "info.admin.commands",
-            "Comandos disponibles: `/evento`, `/add-admin`, "
-            "`/null-admin` y `/zona-horaria`.",
-        )
+        "**" + await tr(guild.id, "info.admin.title", "⚙️ Administrar Eventos", lang=idioma.value) + "**\n"
+        + await tr(guild.id, "info.admin.purpose", "En este canal se crean, editan, pausan o cancelan eventos; también se aceptan o rechazan invitaciones y se registran resultados.", lang=idioma.value) + "\n"
+        + await tr(guild.id, "info.admin.commands", "Comandos disponibles: `/evento`, `/add-admin`, `/null-admin`, `/zona-horaria` e `/idioma`.", lang=idioma.value)
     )
     await info_channel.send(admin_info)
 
     signup_info = (
-        "**"
-        + await tr(guild.id, "info.signup.title", "✏️ Inscripciones")
-        + "**\n"
-        + await tr(
-            guild.id,
-            "info.signup.purpose",
-            "Aquí se publican eventos aceptados. Todos pueden inscribirse "
-            "y usar `/historial-events`.",
-        )
-        + "\n"
-        + await tr(
-            guild.id,
-            "info.signup.username_required",
-            "El nombre de usuario en el juego es obligatorio para el "
-            "registro de récords y el ranking.",
-        )
+        "**" + await tr(guild.id, "info.signup.title", "✏️ Inscripciones", lang=idioma.value) + "**\n"
+        + await tr(guild.id, "info.signup.purpose", "Aquí se publican eventos aceptados. Todos pueden inscribirse, usar `/historial-events` y cambiar su `/idioma`.", lang=idioma.value) + "\n"
+        + await tr(guild.id, "info.signup.username_required", "El nombre de usuario en el juego es obligatorio para el registro de récords y el ranking.", lang=idioma.value)
     )
     await info_channel.send(signup_info)
 
     await info_channel.send(
-        await tr(
-            guild.id,
-            "info.timezone",
-            "Las horas se muestran según la zona local de la "
-            "configuración individual de tu Discord.",
-        )
+        await tr(guild.id, "info.timezone", "Las horas se muestran según la zona local de la configuración individual de tu Discord.", lang=idioma.value)
         + "\n"
-        + await tr(
-            guild.id,
-            "info.delete_message",
-            "Borrar un mensaje de evento no cancela el evento.",
-        )
+        + await tr(guild.id, "info.delete_message", "Borrar un mensaje de evento no cancela el evento.", lang=idioma.value)
     )
 
     results_info = (
-        await tr(
-            guild.id,
-            "info.results.timeline",
-            "Los administradores reciben avisos si faltan resultados.",
-        )
-        + "\n"
-        + await tr(
-            guild.id,
-            "info.results.extension",
-            "Se puede aplazar el plazo una hora; después se ofrece "
-            "adoptar el evento.",
-        )
-        + "\n"
-        + await tr(
-            guild.id,
-            "info.results.rescue",
-            "La persona que acepte registrar resultados recibe permiso "
-            "temporal por 30 minutos.",
-        )
-        + "\n"
-        + await tr(
-            guild.id,
-            "info.results.penalty",
-            "Un evento inconcluso aplica una sanción de 7 días.",
-        )
-        + "\n"
-        + await tr(
-            guild.id,
-            "info.results.reward",
-            "Se puede otorgar una bonificación bajo las condiciones "
-            "del sistema.",
-        )
+        await tr(guild.id, "info.results.timeline", "Los administradores reciben avisos si faltan resultados.", lang=idioma.value) + "\n"
+        + await tr(guild.id, "info.results.extension", "Se puede aplazar el plazo una hora; después se ofrece adoptar el evento.", lang=idioma.value) + "\n"
+        + await tr(guild.id, "info.results.rescue", "La persona que acepte registrar resultados recibe permiso temporal por 30 minutos.", lang=idioma.value) + "\n"
+        + await tr(guild.id, "info.results.penalty", "Un evento inconcluso aplica una sanción de 7 días.", lang=idioma.value) + "\n"
+        + await tr(guild.id, "info.results.reward", "Se puede otorgar una bonificación bajo las condiciones del sistema.", lang=idioma.value)
     )
     await info_channel.send(results_info)
 
@@ -1283,543 +2155,172 @@ async def configure(
         await tr(
             guild.id,
             "admin.configure.done",
-            "Configuración lista: {info}, {admin}, {inscripciones}. "
-            "Asigna miembros al rol Admin Eventos.",
+            "Configuración lista: {info}, {admin}, {inscripciones}. Asigna miembros al rol Admin Eventos.",
             info=info_channel.mention,
             admin=admin_channel.mention,
             inscripciones=signup_channel.mention,
+            lang=idioma.value,
         ),
         ephemeral=True,
     )
 
 
-@bot.tree.command(
-    name="add-admin",
-    description="Asigna el rol Admin Eventos",
-)
+@bot.tree.command(name="add-admin", description="Asigna el rol Admin Eventos")
 @app_commands.guild_only()
-async def add_admin(
-    interaction: discord.Interaction,
-    miembro: discord.Member,
-):
+async def add_admin(interaction: discord.Interaction, miembro: discord.Member):
     if not await is_event_admin(interaction):
         return
-
     if interaction.channel.name != ADMIN:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "admin.command.channel",
-                f"Usa este comando en el canal {ADMIN}.",
-            ),
+            await tr(interaction.guild_id, "admin.command.channel", f"Usa este comando en el canal {ADMIN}.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
     role = discord.utils.get(interaction.guild.roles, name=ADMIN_ROLE)
     if role:
-        await miembro.add_roles(
-            role,
-            reason=f"Asignado por {interaction.user}",
-        )
+        await miembro.add_roles(role, reason=f"Asignado por {interaction.user}")
 
     await interaction.response.send_message(
-        await tr(
-            interaction.guild_id,
-            "admin.add.success",
-            "Rol asignado a {miembro}.",
-            miembro=miembro.mention,
-        )
+        await tr(interaction.guild_id, "admin.add.success", "Rol asignado a {miembro}.", miembro=miembro.mention, user_id=interaction.user.id)
     )
 
 
-@bot.tree.command(
-    name="null-admin",
-    description="Quita el rol Admin Eventos",
-)
+@bot.tree.command(name="null-admin", description="Quita el rol Admin Eventos")
 @app_commands.guild_only()
-async def null_admin(
-    interaction: discord.Interaction,
-    miembro: discord.Member,
-):
+async def null_admin(interaction: discord.Interaction, miembro: discord.Member):
     if not await is_event_admin(interaction):
         return
-
     if interaction.channel.name != ADMIN:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "admin.command.channel",
-                f"Usa este comando en el canal {ADMIN}.",
-            ),
+            await tr(interaction.guild_id, "admin.command.channel", f"Usa este comando en el canal {ADMIN}.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
     role = discord.utils.get(interaction.guild.roles, name=ADMIN_ROLE)
     if role and role in miembro.roles:
-        await miembro.remove_roles(
-            role,
-            reason=f"Retirado por {interaction.user}",
-        )
+        await miembro.remove_roles(role, reason=f"Retirado por {interaction.user}")
 
     await interaction.response.send_message(
-        await tr(
-            interaction.guild_id,
-            "admin.remove.success",
-            "Rol retirado a {miembro}.",
-            miembro=miembro.mention,
-        )
+        await tr(interaction.guild_id, "admin.remove.success", "Rol retirado a {miembro}.", miembro=miembro.mention, user_id=interaction.user.id)
     )
 
 
-@bot.tree.command(
-    name="zona-horaria",
-    description="Configura la zona horaria del servidor",
-)
+@bot.tree.command(name="zona-horaria", description="Configura la zona horaria del servidor")
 @app_commands.guild_only()
 @app_commands.autocomplete(zona=autocomplete_timezone)
-async def set_timezone(
-    interaction: discord.Interaction,
-    zona: str,
-):
+async def set_timezone(interaction: discord.Interaction, zona: str):
     if not await is_event_admin(interaction):
         return
-
     if interaction.channel.name != ADMIN:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "admin.command.channel",
-                f"Usa este comando en el canal {ADMIN}.",
-            ),
+            await tr(interaction.guild_id, "admin.command.channel", f"Usa este comando en el canal {ADMIN}.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    try:
-        ZoneInfo(zona)
-    except ZoneInfoNotFoundError:
+    resolved_tz = resolve_timezone(zona)
+    if not resolved_tz:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "timezone.invalid",
-                "Zona no válida; elige una zona de la lista.",
-            ),
+            await tr(interaction.guild_id, "timezone.invalid", "Zona no válida; elige una zona de la lista o escribe por ejemplo America/Santiago o UTC-3.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    server_config = await config(interaction.guild_id)
-    if not server_config:
+    server_cfg = await config(interaction.guild_id)
+    if not server_cfg:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "timezone.setup_first",
-                "Ejecuta /configurar-app primero.",
-            ),
+            await tr(interaction.guild_id, "timezone.setup_first", "Ejecuta /configurar-app primero.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    server_config["zona_horaria"] = zona
-    await api("upsert_server", server=server_config)
+    server_cfg["zona_horaria"] = resolved_tz
+    await api("upsert_server", server=server_cfg)
     server_cache.pop(str(interaction.guild_id), None)
 
     await interaction.response.send_message(
-        await tr(
-            interaction.guild_id,
-            "timezone.saved",
-            "Zona horaria guardada: **{zona_horaria}**.",
-            zona_horaria=zona,
-        )
+        await tr(interaction.guild_id, "timezone.saved", "Zona horaria guardada: **{zona_horaria}**.", zona_horaria=resolved_tz, user_id=interaction.user.id)
     )
 
 
-@bot.tree.command(
-    name="servidores-eventos",
-    description="Muestra servidores conectados disponibles para invitar",
-)
+@bot.tree.command(name="servidores-eventos", description="Muestra servidores conectados disponibles para invitar")
 @app_commands.guild_only()
 async def servers(interaction: discord.Interaction):
     if not await is_event_admin(interaction):
         return
-
-    rows = await api(
-        "list_servers",
-        exclude_id=str(interaction.guild_id),
-    )
-
+    rows = await api("list_servers", exclude_id=str(interaction.guild_id))
     text = "\n".join(
-        f"{server.get('nombre_clan') or server['nombre_servidor']} "
-        f"- {server['id_servidor']}"
-        for server in rows
-    ) or await tr(
-        interaction.guild_id,
-        "servers.none",
-        "No hay otros servidores configurados.",
-    )
+        f"{s.get('nombre_clan') or s['nombre_servidor']} - {s['id_servidor']}"
+        for s in rows
+    ) or await tr(interaction.guild_id, "servers.none", "No hay otros servidores configurados.", user_id=interaction.user.id)
 
-    await interaction.response.send_message(
-        text[:1900],
-        ephemeral=True,
-    )
+    await interaction.response.send_message(text[:1900], ephemeral=True)
 
 
-async def autocomplete_game(interaction, current):
-    try:
-        rows = await catalog(interaction.guild_id)
-        return unique_choices(rows, "juego_id", "juego", current)
-    except Exception:
-        log.exception("No se pudo cargar el catálogo de juegos")
-        return []
-
-
-async def autocomplete_mode(interaction, current):
-    try:
-        game_id = getattr(interaction.namespace, "juego", "")
-        if not game_id:
-            return []
-
-        rows = await catalog(
-            interaction.guild_id,
-            juego_id=game_id,
-        )
-
-        unique = set()
-        choices = []
-        query = (current or "").casefold()
-
-        for row in rows:
-            value = str(row.get("modalidad_id", "")).strip()
-            label = str(
-                row.get("_modalidad_visible")
-                or row.get("modalidad_es")
-                or ""
-            ).strip()
-
-            if not value or value in unique:
-                continue
-            if query and query not in label.casefold():
-                continue
-
-            unique.add(value)
-            choices.append(
-                app_commands.Choice(
-                    name=label[:100],
-                    value=value[:100],
-                )
-            )
-
-            if len(choices) == 25:
-                break
-
-        return choices
-
-    except Exception:
-        log.exception("No se pudo cargar el catálogo de modalidades")
-        return []
-
-
-async def autocomplete_map(interaction, current):
-    try:
-        game_id = getattr(interaction.namespace, "juego", "")
-        mode_id = getattr(interaction.namespace, "modalidad", "")
-
-        if not game_id or not mode_id:
-            return []
-
-        rows = await catalog(
-            interaction.guild_id,
-            juego_id=game_id,
-            modalidad_id=mode_id,
-        )
-
-        return unique_choices(
-            rows,
-            "mapa_id",
-            "mapa",
-            current,
-        )
-
-    except Exception:
-        log.exception("No se pudo cargar el catálogo de mapas")
-        return []
-
-
-async def autocomplete_event_type(interaction, current):
-    options = [
-        ("interno", "event.type.internal", "Evento Interno"),
-        ("entre_clanes", "event.type.clans", "Evento Entre Clanes"),
-    ]
-
-    choices = []
-    query = (current or "").casefold()
-
-    for value, key, fallback in options:
-        label = await tr(interaction.guild_id, key, fallback)
-        if not query or query in label.casefold():
-            choices.append(
-                app_commands.Choice(
-                    name=label[:100],
-                    value=value,
-                )
-            )
-
-    return choices
-
-
-async def autocomplete_history_filter(interaction, current):
-    options = [
-        ("general", "history.filter.general", "General"),
-        ("servidor", "history.filter.server", "Servidor"),
-        ("modalidad", "history.filter.mode", "Modalidad"),
-        ("fechas", "history.filter.dates", "Fechas"),
-    ]
-
-    choices = []
-    query = (current or "").casefold()
-
-    for value, key, fallback in options:
-        label = await tr(interaction.guild_id, key, fallback)
-        if not query or query in label.casefold():
-            choices.append(
-                app_commands.Choice(
-                    name=label[:100],
-                    value=value,
-                )
-            )
-
-    return choices
-
-
-@bot.tree.command(
-    name="evento",
-    description="Prepara un evento interno o entre clanes",
-)
+@bot.tree.command(name="evento", description="Prepara un evento interno o entre clanes mediante menús interactivos")
 @app_commands.guild_only()
-@app_commands.autocomplete(
-    tipo=autocomplete_event_type,
-    juego=autocomplete_game,
-    modalidad=autocomplete_mode,
-    mapa=autocomplete_map,
-)
+@app_commands.autocomplete(tipo=autocomplete_event_type)
 async def create_event(
     interaction: discord.Interaction,
     tipo: str,
     nombre: str,
-    juego: str,
-    modalidad: str,
-    mapa: str,
     inicio: str,
     cierre_inscripciones: str,
-    vueltas: str,
     descripcion: str,
-    servidores_ids: str = "",
 ):
     if not await is_event_admin(interaction):
         return
-
     if interaction.channel.name != ADMIN:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "admin.command.channel",
-                f"Usa este comando en el canal {ADMIN}.",
-            ),
+            await tr(interaction.guild_id, "admin.command.channel", f"Usa este comando en el canal {ADMIN}.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    server_config = await config(interaction.guild_id)
-    if not server_config:
+    sanction = await check_server_sanction(interaction.guild_id)
+    if sanction:
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "timezone.setup_first",
-                "Ejecuta /configurar-app primero.",
-            ),
+            "Este servidor tiene una sanción activa y no puede crear eventos hasta que finalice.",
             ephemeral=True,
         )
 
+    server_cfg = await config(interaction.guild_id)
+    if not server_cfg:
+        return await interaction.response.send_message(
+            await tr(interaction.guild_id, "timezone.setup_first", "Ejecuta /configurar-app primero.", user_id=interaction.user.id),
+            ephemeral=True,
+        )
+
+    if tipo not in ("interno", "entre_clanes"):
+        return await interaction.response.send_message("Tipo de evento no válido.", ephemeral=True)
+
+    tz_name = server_cfg.get("zona_horaria", "UTC")
     try:
-        timezone = ZoneInfo(
-            server_config.get("zona_horaria", "UTC")
-        )
-        start = datetime.fromisoformat(
-            inicio.replace("Z", "+00:00")
-        )
-        cutoff = datetime.fromisoformat(
-            cierre_inscripciones.replace("Z", "+00:00")
-        )
-
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone)
-        if cutoff.tzinfo is None:
-            cutoff = cutoff.replace(tzinfo=timezone)
-
-        if cutoff >= start or start <= datetime.now(start.tzinfo):
+        start_dt = parse_user_datetime(inicio, tz_name)
+        cutoff_dt = parse_user_datetime(cierre_inscripciones, tz_name)
+        if cutoff_dt >= start_dt or start_dt <= datetime.now(start_dt.tzinfo):
             return await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "event.create.time_error",
-                    "El cierre de inscripciones debe ser anterior al "
-                    "inicio y ambas fechas futuras.",
-                ),
+                await tr(interaction.guild_id, "event.create.time_error", "El cierre de inscripciones debe ser anterior al inicio y ambas fechas futuras.", user_id=interaction.user.id),
                 ephemeral=True,
             )
-
     except (ValueError, ZoneInfoNotFoundError):
         return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "event.create.date_error",
-                "Fecha/hora inválida. Usa AAAA-MM-DD HH:MM en "
-                "{zona_horaria}.",
-                zona_horaria=server_config.get("zona_horaria", "UTC"),
-            ),
+            await tr(interaction.guild_id, "event.create.date_error", "Fecha/hora inválida. Usa AAAA-MM-DD HH:MM en {zona_horaria}.", zona_horaria=tz_name, user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    invite_ids = [
-        value.strip()
-        for value in servidores_ids.split(",")
-        if value.strip()
-    ]
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    rows = await catalog(interaction.guild_id, user_id=interaction.user.id, locale=interaction.locale)
+    if not rows:
+        return await interaction.followup.send("No hay modalidades o mapas activos en Parametros.", ephemeral=True)
 
-    if tipo == "entre_clanes":
-        available = {
-            str(server["id_servidor"])
-            for server in await api(
-                "list_servers",
-                exclude_id=str(interaction.guild_id),
-            )
-        }
+    draft = EventDraft(interaction, tipo, nombre.strip(), start_dt, cutoff_dt, descripcion.strip())
+    draft.catalog_rows = rows
 
-        if not invite_ids:
-            return await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "event.create.servers_missing",
-                    "Selecciona al menos un servidor conectado para invitar.",
-                ),
-                ephemeral=True,
-            )
-
-        if any(server_id not in available for server_id in invite_ids):
-            return await interaction.response.send_message(
-                await tr(
-                    interaction.guild_id,
-                    "event.create.servers_invalid",
-                    "Uno o más IDs no corresponden a servidores conectados. "
-                    "Usa /servidores-eventos para consultarlos.",
-                ),
-                ephemeral=True,
-            )
-
-    catalog_rows = await catalog(
-        interaction.guild_id,
-        juego_id=juego,
-        modalidad_id=modalidad,
-    )
-
-    selected = next(
-        (
-            row for row in catalog_rows
-            if str(row.get("mapa_id")) == str(mapa)
-        ),
-        None,
-    )
-
-    if not selected:
-        return await interaction.response.send_message(
-            await tr(
-                interaction.guild_id,
-                "event.create.invalid_catalog",
-                "Ese juego, modalidad o mapa no está activo en Parametros. "
-                "Actualiza el catálogo e inténtalo de nuevo.",
-            ),
-            ephemeral=True,
-        )
-
-    language = language_code(server_config.get("idioma"))
-    modality_label = (
-        selected.get(LANG_COLUMNS.get(language, "modalidad_es"))
-        or selected.get("modalidad_es")
-    )
-    game_label = selected.get("juego", "")
-    map_label = selected.get("mapa", "")
-
-    data = {
-        "tipo_evento": tipo,
-        "nombre_evento": nombre,
-        "modalidad": modality_label,
-        "mapa": map_label,
-        "juego": game_label,
-        "cantidad_vueltas": vueltas,
-        "fecha_hora_inicio": start.isoformat(),
-        "fecha_hora_cierre_inscripciones": cutoff.isoformat(),
-        "zona_horaria_creador": server_config.get(
-            "zona_horaria",
-            "UTC",
-        ),
-        "descripcion": descripcion,
-        "servidores_invitados_ids": invite_ids,
-        "servidores_confirmados_ids": [],
-    }
-
-    type_label = await tr(
-        interaction.guild_id,
-        "event.type.internal" if tipo == "interno" else "event.type.clans",
-        "Evento Interno" if tipo == "interno" else "Evento Entre Clanes",
-    )
-
-    preview_text = (
-        f"**{type_label}**\n"
-        f"{game_label} · {modality_label} · {map_label}\n"
-        f"**{await tr(interaction.guild_id, 'event.field.start', 'Fecha y hora')}:** "
-        f"<t:{int(start.timestamp())}:F>\n"
-        f"**{await tr(interaction.guild_id, 'event.field.signup_deadline', 'Inscripciones hasta')}:** "
-        f"<t:{int(cutoff.timestamp())}:F>\n"
-        f"**{await tr(interaction.guild_id, 'event.field.laps', 'Cantidad de vueltas')}:** "
-        f"{vueltas}\n\n"
-        f"{await tr(interaction.guild_id, 'event.timezone.reminder', 'Recuerda elegir una fecha y hora adecuadas para todos los participantes.')}\n\n"
-        f"{await tr(interaction.guild_id, 'event.description.hint', 'Considera incluir tipos de auto, reglamentos y parámetros de jueces.')}\n\n"
-        f"**{await tr(interaction.guild_id, 'event.field.description', 'Descripción')}:**\n"
-        f"{descripcion[:700]}"
-    )
-
-    embed = discord.Embed(
-        title=nombre,
-        description=preview_text[:4000],
-        color=0xD62828,
-    )
-
-    view = ConfirmCreate(
-        data,
-        invite_ids,
-        await tr(
-            interaction.guild_id,
-            "event.create.confirm",
-            "Confirmar evento",
-        ),
-        await tr(
-            interaction.guild_id,
-            "event.create.discard",
-            "Descartar",
-        ),
-    )
-
-    await interaction.response.send_message(
-        await tr(
-            interaction.guild_id,
-            "event.create.review",
-            "Revisa la información antes de confirmar.",
-        ),
-        embed=embed,
-        view=view,
+    await interaction.followup.send(
+        f"Configurando **{draft.nombre}**.\nSelecciona la **modalidad** (después elegirás el mapa con su juego incluido):",
+        view=ModalityPickerView(draft),
         ephemeral=True,
     )
 
 
-@bot.tree.command(
-    name="historial-events",
-    description="Consulta el historial público de eventos",
-)
+@bot.tree.command(name="historial-events", description="Consulta el historial público de eventos")
 @app_commands.autocomplete(filtro=autocomplete_history_filter)
 async def history(
     interaction: discord.Interaction,
@@ -1844,55 +2345,35 @@ async def history(
     try:
         events = await api("history", filters=filters)
         lines = []
-
-        for event in events[:30]:
+        for ev in events[:30]:
             lines.append(
                 await tr(
                     interaction.guild_id,
                     "history.event_line",
-                    "{nombre_evento} | {modalidad} | {estado} — "
-                    "{fecha_hora_inicio}",
-                    nombre_evento=event.get("nombre_evento", "Evento"),
-                    modalidad=event.get("modalidad", ""),
-                    estado=event.get("estado", ""),
-                    fecha_hora_inicio=event.get(
-                        "fecha_hora_inicio",
-                        "Sin fecha",
-                    ),
+                    "{nombre_evento} | {modalidad} | {estado} — {fecha_hora_inicio}",
+                    nombre_evento=ev.get("nombre_evento", "Evento"),
+                    modalidad=f"{ev.get('modalidad', '')} ({ev.get('mapa', '')} - {ev.get('juego', '')})",
+                    estado=ev.get("estado", ""),
+                    fecha_hora_inicio=ev.get("fecha_hora_inicio", "Sin fecha"),
+                    user_id=interaction.user.id,
                 )
             )
 
         if not lines:
-            lines = [
-                await tr(
-                    interaction.guild_id,
-                    "history.empty",
-                    "No hay eventos para ese filtro.",
-                )
-            ]
+            lines = [await tr(interaction.guild_id, "history.empty", "No hay eventos para ese filtro.", user_id=interaction.user.id)]
 
         text = "\n\n".join(lines)
-        for position in range(0, len(text), 1850):
-            await interaction.followup.send(
-                text[position:position + 1850]
-            )
+        for pos in range(0, len(text), 1850):
+            await interaction.followup.send(text[pos:pos + 1850])
 
     except Exception as ex:
         await interaction.followup.send(
-            await tr(
-                interaction.guild_id,
-                "history.error",
-                "Error consultando historial: {error}",
-                error=ex,
-            )
+            await tr(interaction.guild_id, "history.error", "Error consultando historial: {error}", error=ex, user_id=interaction.user.id)
         )
 
 
 async def health(_request):
-    return web.json_response({
-        "ok": True,
-        "service": "Events.xyz",
-    })
+    return web.json_response({"ok": True, "service": "Events.xyz"})
 
 
 async def main():

@@ -216,7 +216,7 @@ async def set_timezone(idiscord.Interaction,zonastr)
 async def servers(idiscord.Interaction)
     if not await is_event_admin(i) return
     rows=await api('list_servers',exclude_id=str(i.guild_id))
-    text='n'.join(f{s['nombre_servidor']} — `{s['id_servidor']}` for s in rows) or 'No hay otros servidores configurados.'
+    text="\n".join(f"{s['nombre_servidor']} - {s['id_servidor']}" for s in rows) or "No hay otros servidores configurados."
     await i.response.send_message(text[1900],ephemeral=True)
 
 @bot.tree.command(name='evento',description='Prepara un evento interno o entre clanes')

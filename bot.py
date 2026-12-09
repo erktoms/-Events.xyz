@@ -254,7 +254,11 @@ async def history(idiscord.Interaction,filtroapp_commands.Choice[str],modalidads
         if fecha_hasta filters['fecha_hasta']=fecha_hasta
     try
         events=await api('history',filters=filters)
-        lines=[f{e.get('nombre_evento','Evento')} · {e.get('modalidad','')} · {e.get('estado','')}n{e.get('fecha_hora_inicio','—')} for e in events[30]] or ['No hay eventos para ese filtro.']
+        lines = [
+            f"**{e.get('nombre_evento', 'Evento')}** | {e.get('modalidad', '')} | {e.get('estado', '')}\n"
+            f"{e.get('fecha_hora_inicio', 'Sin fecha')}"
+            for e in events[:30]
+        ] or ["No hay eventos para ese filtro."]
         text='nn'.join(lines)
         for pos in range(0,len(text),1850) await i.followup.send(text[pospos+1850])
     except Exception as ex await i.followup.send(f'Error consultando historial {ex}')

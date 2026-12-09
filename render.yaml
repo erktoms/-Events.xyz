@@ -1,9 +1,11 @@
 services:
-  - type: worker
+  - type: web
     name: events-xyz-bot
     runtime: python
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
+    healthCheckPath: /healthz
     envVars:
       - key: DISCORD_TOKEN
         sync: false

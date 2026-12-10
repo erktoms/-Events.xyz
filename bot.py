@@ -2203,33 +2203,251 @@ async def autocomplete_history_filter(interaction: discord.Interaction, current:
     return choices
 
 
+TIMEZONE_REGIONS = [
+    ("África", "africa"),
+    ("Américas", "americas"),
+    ("Asia", "asia"),
+    ("Europa", "europe"),
+    ("Oceanía", "oceania"),
+    ("Otras zonas", "other"),
+]
+
+
+def timezone_region(zone):
+    if zone.startswith("Africa/"):
+        return "africa"
+    if zone.startswith(("America/", "US/", "Canada/", "Brazil/", "Chile/", "Mexico/")):
+        return "americas"
+    if zone.startswith(("Asia/", "Indian/")):
+        return "asia"
+    if zone.startswith("Europe/"):
+        return "europe"
+    if zone.startswith(("Australia/", "Pacific/")):
+        return "oceania"
+    return "other"
+
+
+def timezones_in_region(region):
+    return sorted(zone for zone in available_timezones() if timezone_region(zone) == region)
+
+
+class SetupLanguageSelect(discord.ui.Select):
+    def __init__(self, owner_view):
+        self.owner_view = owner_view
+        options = [
+            discord.SelectOption(label=name, value=code, default=(code == owner_view.language))
+            for name, code in LANGUAGE_CHOICES
+        ]
+        super().__init__(placeholder="Idioma predeterminado del servidor", min_values=1, max_values=1, options=options, row=0)
+
+    async def callback(self, interaction):
+        self.owner_view.language = self.values[0]
+        await interaction.response.edit_message(
+            content="Idioma seleccionado. Elige región y zona horaria y luego continúa.",
+            view=TimezoneBrowserView.from_existing(self.owner_view),
+        )
+
+
+class RegionSelect(discord.ui.Select):
+    def __init__(self, owner_view):
+        self.owner_view = owner_view
+        options = [
+            discord.SelectOption(label=label, value=value, default=(value == owner_view.region))
+            for label, value in TIMEZONE_REGIONS
+        ]
+        row = 1 if owner_view.purpose == "setup" else 0
+        super().__init__(placeholder="Región horaria", min_values=1, max_values=1, options=options, row=row)
+
+    async def callback(self, interaction):
+        self.owner_view.region = self.values[0]
+        self.owner_view.page = 0
+        self.owner_view.timezone = None
+        await interaction.response.edit_message(
+            content=self.owner_view.prompt,
+            view=TimezoneBrowserView.from_existing(self.owner_view),
+        )
+
+
+class ZoneSelect(discord.ui.Select):
+    def __init__(self, owner_view):
+        self.owner_view = owner_view
+        row = 2 if owner_view.purpose == "setup" else 1
+        zones = timezones_in_region(owner_view.region) if owner_view.region else []
+        pages = max(1, (len(zones) + 24) // 25)
+        start = owner_view.page * 25
+        chunk = zones[start:start + 25]
+        opts = [
+            discord.SelectOption(label=zone[:100], value=zone, default=(zone == owner_view.timezone))
+            for zone in chunk
+        ]
+        if not opts:
+            opts = [discord.SelectOption(label="Selecciona primero una región", value="__none__")]
+        placeholder = f"Zona horaria · página {owner_view.page + 1}/{pages}" if zones else "Zona horaria"
+        super().__init__(placeholder=placeholder, min_values=1, max_values=1, options=opts, disabled=not zones, row=row)
+
+    async def callback(self, interaction):
+        self.owner_view.timezone = self.values[0]
+        await interaction.response.edit_message(
+            content=self.owner_view.prompt,
+            view=TimezoneBrowserView.from_existing(self.owner_view),
+        )
+
+
+class TimezoneBrowserView(discord.ui.View):
+    def __init__(self, owner_id, purpose, language="es", region=None, timezone_name=None, page=None, saved_role_ids=None):
+        super().__init__(timeout=300)
+        self.owner_id = int(owner_id)
+        self.purpose = purpose
+        self.language = language_code(language)
+        self.timezone = timezone_name
+        self.region = region or (timezone_region(timezone_name) if timezone_name else None)
+        self.page = 0 if page is None else page
+        if page is None and timezone_name and self.region:
+            zones = timezones_in_region(self.region)
+            if timezone_name in zones:
+                self.page = zones.index(timezone_name) // 25
+        self.saved_role_ids = list(saved_role_ids or [])
+        self.prompt = (
+            "Selecciona el idioma del servidor y, por separado, una región y una zona horaria."
+            if purpose == "setup"
+            else "Selecciona una región y después la zona horaria que quieres guardar para tu usuario."
+        )
+
+        if purpose == "setup":
+            self.add_item(SetupLanguageSelect(self))
+        self.add_item(RegionSelect(self))
+        self.add_item(ZoneSelect(self))
+
+        zones = timezones_in_region(self.region) if self.region else []
+        pages = max(1, (len(zones) + 24) // 25)
+        if pages > 1:
+            row = 3 if purpose == "setup" else 2
+            prev = discord.ui.Button(label="◀ Anterior", style=discord.ButtonStyle.secondary, row=row, disabled=(page == 0))
+            nxt = discord.ui.Button(label="Siguiente ▶", style=discord.ButtonStyle.secondary, row=row, disabled=(page >= pages - 1))
+            prev.callback = lambda inter: self.turn_page(inter, -1)
+            nxt.callback = lambda inter: self.turn_page(inter, 1)
+            self.add_item(prev)
+            self.add_item(nxt)
+
+        row = 4 if purpose == "setup" else 3
+        apply_button = discord.ui.Button(
+            label="Continuar" if purpose == "setup" else "Guardar zona horaria",
+            style=discord.ButtonStyle.primary,
+            row=row,
+        )
+        apply_button.callback = self.apply
+        self.add_item(apply_button)
+        cancel = discord.ui.Button(label="Cancelar", style=discord.ButtonStyle.secondary, row=row)
+        cancel.callback = self.cancel
+        self.add_item(cancel)
+
+    @classmethod
+    def from_existing(cls, view):
+        return cls(view.owner_id, view.purpose, view.language, view.region, view.timezone, view.page, view.saved_role_ids)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Este menú pertenece a otra persona.", ephemeral=True)
+            return False
+        if self.purpose == "setup" and not interaction.user.guild_permissions.manage_guild:
+            await interaction.response.send_message("Necesitas Gestionar servidor para configurar la app.", ephemeral=True)
+            return False
+        return True
+
+    async def turn_page(self, interaction, delta):
+        zones = timezones_in_region(self.region) if self.region else []
+        pages = max(1, (len(zones) + 24) // 25)
+        self.page = max(0, min(pages - 1, self.page + delta))
+        await interaction.response.edit_message(content=self.prompt, view=TimezoneBrowserView.from_existing(self))
+
+    async def apply(self, interaction):
+        if not self.timezone or not self.region:
+            return await interaction.response.send_message("Selecciona una región y una zona horaria para continuar.", ephemeral=True)
+        if self.purpose == "setup":
+            if not self.language:
+                return await interaction.response.send_message("Selecciona el idioma predeterminado.", ephemeral=True)
+            await interaction.response.edit_message(
+                content="Selecciona los roles que deben quedar por encima de **Admin Eventos** y pulsa Aplicar configuración.",
+                view=SetupRolesView(interaction, self.language, self.timezone, self.saved_role_ids),
+            )
+            return
+
+        try:
+            uid = str(interaction.user.id)
+            await interaction.response.defer(ephemeral=True)
+            await api("upsert_user_preferences", preferences={"id_usuario_discord": uid, "zona_horaria": self.timezone})
+            current = await user_preferences(uid)
+            user_preferences_cache[uid] = (
+                asyncio.get_running_loop().time() + CACHE_SECONDS,
+                {**current, "zona_horaria": self.timezone},
+            )
+            await interaction.edit_original_response(
+                content=await tr(interaction.guild_id, "timezone.saved", "Tu zona horaria quedó guardada: **{zona_horaria}**.", zona_horaria=self.timezone, user_id=interaction.user.id),
+                view=None,
+            )
+        except Exception as ex:
+            log.exception("No se pudo guardar zona horaria")
+            if interaction.response.is_done():
+                await interaction.edit_original_response(content=f"No se pudo guardar la zona horaria: {ex}", view=None)
+            else:
+                await interaction.response.edit_message(content=f"No se pudo guardar la zona horaria: {ex}", view=None)
+
+    async def cancel(self, interaction):
+        await interaction.response.edit_message(content="Configuración cancelada.", view=None)
+
+
 @bot.tree.command(name="idioma", description="Configura tu idioma individual para Events.xyz")
-@app_commands.choices(
-    idioma=[app_commands.Choice(name=name, value=code) for name, code in LANGUAGE_CHOICES]
-)
-async def set_user_language(interaction: discord.Interaction, idioma: app_commands.Choice[str]):
-    uid = str(interaction.user.id)
-    await api(
-        "upsert_user_preferences",
-        preferences={
-            "id_usuario_discord": uid,
-            "idioma_preferido": idioma.value,
-        },
-    )
-    current = await user_preferences(uid)
-    user_preferences_cache[uid] = (
-        asyncio.get_running_loop().time() + CACHE_SECONDS,
-        {**current, "idioma_preferido": idioma.value},
-    )
-    await interaction.response.send_message(
-        await tr(
-            interaction.guild_id,
-            "language.saved",
-            f"Idioma individual guardado: **{idioma.name}**.",
-            lang=idioma.value,
-        ),
-        ephemeral=True,
-    )
+async def set_user_language(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    current = await user_preferences(interaction.user.id)
+    view = LanguagePreferenceView(interaction.user.id, current.get("idioma_preferido") or "es")
+    await interaction.followup.send("Elige tu idioma individual para Events.xyz.", view=view, ephemeral=True)
+
+
+class LanguagePreferenceView(discord.ui.View):
+    def __init__(self, owner_id, current_language):
+        super().__init__(timeout=300)
+        self.owner_id = int(owner_id)
+        self.add_item(LanguagePreferenceSelect(self, current_language))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Este menú pertenece a otra persona.", ephemeral=True)
+            return False
+        return True
+
+
+class LanguagePreferenceSelect(discord.ui.Select):
+    def __init__(self, owner_view, current_language):
+        self.owner_view = owner_view
+        options = [
+            discord.SelectOption(label=name, value=code, default=code == current_language)
+            for name, code in LANGUAGE_CHOICES
+        ]
+        super().__init__(placeholder="Selecciona tu idioma", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction):
+        language = self.values[0]
+        uid = str(interaction.user.id)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            await api("upsert_user_preferences", preferences={"id_usuario_discord": uid, "idioma_preferido": language})
+            current = await user_preferences(uid)
+            user_preferences_cache[uid] = (
+                asyncio.get_running_loop().time() + CACHE_SECONDS,
+                {**current, "idioma_preferido": language},
+            )
+            label = next((name for name, code in LANGUAGE_CHOICES if code == language), language)
+            await interaction.edit_original_response(
+                content=await tr(interaction.guild_id, "language.saved", f"Idioma individual guardado: **{label}**.", lang=language),
+                view=None,
+            )
+        except Exception as ex:
+            log.exception("No se pudo guardar idioma")
+            if interaction.response.is_done():
+                await interaction.edit_original_response(content=f"No se pudo guardar el idioma: {ex}", view=None)
+            else:
+                await interaction.response.edit_message(content=f"No se pudo guardar el idioma: {ex}", view=None)
 
 
 class ProtectedRolesSelect(discord.ui.RoleSelect):
@@ -2296,37 +2514,33 @@ class SetupRolesView(discord.ui.View):
 
 @bot.tree.command(name="configurar-app", description="Crea categoría, canales y rol de Events.xyz")
 @app_commands.guild_only()
-@app_commands.choices(
-    idioma=[app_commands.Choice(name=name, value=code) for name, code in LANGUAGE_CHOICES]
-)
-@app_commands.autocomplete(zona_horaria=autocomplete_timezone)
-async def configure(
-    interaction: discord.Interaction,
-    idioma: app_commands.Choice[str],
-    zona_horaria: str,
-):
+async def configure(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.manage_guild:
         return await interaction.response.send_message(
             await tr(interaction.guild_id, "admin.manage_server.required", "Solo alguien con el permiso Gestionar servidor puede configurar la app.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    resolved_tz = resolve_timezone(zona_horaria)
-    if not resolved_tz:
-        return await interaction.response.send_message(
-            await tr(interaction.guild_id, "timezone.invalid", "Zona horaria no válida. Elige una zona de la lista o usa formato America/Santiago / UTC-3.", user_id=interaction.user.id),
-            ephemeral=True,
-        )
-
+    await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         saved = await config(interaction.guild_id)
         protected_ids = json.loads((saved or {}).get("roles_protegidos_ids") or "[]")
     except Exception:
+        log.exception("No se pudo leer la configuración anterior del servidor")
         protected_ids = []
+        saved = None
 
-    view = SetupRolesView(interaction, idioma.value, resolved_tz, protected_ids)
-    await interaction.response.send_message(
-        "Selecciona los roles que deben quedar por encima de **Admin Eventos**. El rol de la app debe estar por encima de los roles que administrará y conservar **Gestionar roles**.",
+    saved_language = language_code((saved or {}).get("idioma"))
+    saved_timezone = (saved or {}).get("zona_horaria") or "UTC"
+    view = TimezoneBrowserView(
+        interaction.user.id,
+        "setup",
+        language=saved_language,
+        timezone_name=saved_timezone,
+        saved_role_ids=protected_ids,
+    )
+    await interaction.followup.send(
+        "Elige el idioma predeterminado del servidor. La región y la zona horaria se configuran en controles separados.",
         view=view,
         ephemeral=True,
     )
@@ -2544,43 +2758,33 @@ async def null_admin(interaction: discord.Interaction, miembro: discord.Member):
 
 @bot.tree.command(name="zona-horaria", description="Configura tu zona horaria para crear eventos")
 @app_commands.guild_only()
-@app_commands.autocomplete(zona=autocomplete_timezone)
-async def set_timezone(interaction: discord.Interaction, zona: str):
+async def set_timezone(interaction: discord.Interaction):
     if not await is_event_admin(interaction):
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     if not await is_admin_channel(interaction):
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             await tr(interaction.guild_id, "admin.command.channel", f"Usa este comando en el canal {ADMIN}.", user_id=interaction.user.id),
-            ephemeral=True,
-        )
-
-    resolved_tz = resolve_timezone(zona)
-    if not resolved_tz:
-        return await interaction.response.send_message(
-            await tr(interaction.guild_id, "timezone.invalid", "Zona no válida; elige una zona de la lista o escribe por ejemplo America/Santiago o UTC-3.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
     server_cfg = await config(interaction.guild_id)
     if not server_cfg:
-        return await interaction.response.send_message(
+        return await interaction.followup.send(
             await tr(interaction.guild_id, "timezone.setup_first", "Ejecuta /configurar-app primero.", user_id=interaction.user.id),
             ephemeral=True,
         )
 
-    uid = str(interaction.user.id)
-    await api(
-        "upsert_user_preferences",
-        preferences={"id_usuario_discord": uid, "zona_horaria": resolved_tz},
+    current = await user_preferences(interaction.user.id)
+    view = TimezoneBrowserView(
+        interaction.user.id,
+        "user_timezone",
+        timezone_name=current.get("zona_horaria") or server_cfg.get("zona_horaria") or "UTC",
     )
-    current = await user_preferences(uid)
-    user_preferences_cache[uid] = (
-        asyncio.get_running_loop().time() + CACHE_SECONDS,
-        {**current, "zona_horaria": resolved_tz},
-    )
-
-    await interaction.response.send_message(
-        await tr(interaction.guild_id, "timezone.saved", "Tu zona horaria quedó guardada: **{zona_horaria}**.", zona_horaria=resolved_tz, user_id=interaction.user.id)
+    await interaction.followup.send(
+        "Elige una región y luego la zona horaria que se aplicará solo a tu usuario.",
+        view=view,
+        ephemeral=True,
     )
 
 

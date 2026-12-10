@@ -75,6 +75,20 @@ async def config(guild_id):
     server_cache[str(guild_id)] = (now + 60, result)
     return result
 
+async def is_admin_channel(interaction):
+    """Match the configured admin channel by ID; tolerate Discord's slugified name as fallback."""
+    channel_id = None
+    try:
+        cfg = await config(interaction.guild_id)
+        channel_id = (cfg or {}).get('id_canal_admin_eventos') or (cfg or {}).get('id_canal_admin')
+    except Exception:
+        log.exception('No pude leer el canal Administrar Eventos desde la Sheet; probaré el nombre normalizado.')
+    if channel_id and str(channel_id) == str(interaction.channel_id):
+        return True
+    channel_name = getattr(interaction.channel, 'name', '') or ''
+    normalize = lambda value: re.sub(r'[^a-z0-9]', '', str(value).casefold())
+    return bool(channel_name and normalize(channel_name) == normalize(ADMIN))
+
 async def user_preferences(user_id):
     uid = str(user_id)
     now = asyncio.get_running_loop().time()
@@ -512,10 +526,34 @@ class TimezonePickerView(TimezoneOwnerView):
         super().__init__(owner_id)
         self.add_item(TimezoneSelect(owner_id, region, zones))
 
-class SetupConfirmView(discord.ui.View):
-    def __init__(self, owner_id):
-        super().__init__(timeout=180)
+class ProtectedRolesSelect(discord.ui.RoleSelect):
+    def __init__(self, view_owner, default_roles):
+        self.view_owner = view_owner
+        super().__init__(
+            placeholder='Roles que deben quedar sobre Admin Eventos',
+            min_values=0,
+            max_values=25,
+            default_values=default_roles[:25],
+        )
+
+    async def callback(self, interaction):
+        selected_roles = [role for role in self.values if role != interaction.guild.default_role]
+        self.view_owner.protected_role_ids = [str(role.id) for role in selected_roles]
+        selected = ', '.join(role.mention for role in selected_roles) or 'ninguno (solo se conservarán por encima los roles que ya estén sobre el rol del bot)'
+        await interaction.response.edit_message(
+            content=f'Roles protegidos seleccionados: {selected}\n\nConfirma para crear o reconfigurar los canales y colocar **Admin Eventos** sobre los demás roles de miembros. Discord exige que el rol propio de la app esté por encima de los roles que administrará y tenga Gestionar roles.',
+            view=self.view_owner,
+        )
+
+
+class SetupRolesView(discord.ui.View):
+    def __init__(self, owner_id, guild, saved_role_ids=None):
+        super().__init__(timeout=300)
         self.owner_id = int(owner_id)
+        self.protected_role_ids = [str(x) for x in (saved_role_ids or [])]
+        default_roles = [guild.get_role(int(role_id)) for role_id in self.protected_role_ids]
+        default_roles = [role for role in default_roles if role and role != guild.default_role]
+        self.add_item(ProtectedRolesSelect(self, default_roles))
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id or not interaction.user.guild_permissions.manage_guild:
@@ -523,23 +561,41 @@ class SetupConfirmView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label='Confirmar configuración', style=discord.ButtonStyle.primary)
-    async def confirm(self, interaction, button):
+    @discord.ui.button(label='Aplicar configuración', style=discord.ButtonStyle.primary, row=1)
+    async def apply(self, interaction, button):
         await interaction.response.defer()
         try:
-            await configure_server(interaction)
+            await configure_server(interaction, self.protected_role_ids)
         except Exception as ex:
             log.exception('No se pudo configurar el servidor')
             await interaction.edit_original_response(content=f'No se completó la configuración: {ex}', view=None)
 
-    @discord.ui.button(label='Cancelar', style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Cancelar', style=discord.ButtonStyle.secondary, row=1)
     async def cancel(self, interaction, button):
         await interaction.response.edit_message(content='Configuración cancelada.', view=None)
 
 
-async def configure_server(i: discord.Interaction):
+async def configure_server(i: discord.Interaction, protected_role_ids):
     g=i.guild
+    me = g.me
+    if me is None or not me.guild_permissions.manage_roles:
+        raise RuntimeError('La app necesita el permiso Gestionar roles para asignarse Admin Eventos y mantener la jerarquía.')
     role=discord.utils.get(g.roles,name=ADMIN_ROLE) or await g.create_role(name=ADMIN_ROLE,reason='Events.xyz')
+    protected_roles = [g.get_role(int(rid)) for rid in protected_role_ids]
+    protected_roles = [r for r in protected_roles if r and r != g.default_role and r.id != role.id]
+    bot_ceiling = max((r for r in me.roles if r.id != role.id and r != g.default_role), key=lambda r: r.position, default=None)
+    if bot_ceiling is None:
+        raise RuntimeError('Discord no permite ubicar Admin Eventos: sube primero el rol propio de la app sobre los roles que administrará.')
+    ceiling = min([bot_ceiling.position] + [r.position for r in protected_roles])
+    target_position = ceiling - 1
+    if target_position <= g.default_role.position:
+        raise RuntimeError('No hay espacio jerárquico para Admin Eventos. Sube el rol propio de la app por encima de los roles de miembros y vuelve a ejecutar /configurar-app.')
+    if role.position != target_position:
+        await role.edit(position=target_position, reason='Events.xyz: aplicar jerarquía de Admin Eventos')
+    # The bot must hold Admin Eventos too, while its managed bot role remains above it.
+    me = g.me
+    if role not in me.roles:
+        await me.add_roles(role, reason='Events.xyz: asignar Admin Eventos al bot')
     cat=discord.utils.get(g.categories,name=CATEGORY) or await g.create_category(CATEGORY,overwrites={g.default_role:discord.PermissionOverwrite(view_channel=True,read_message_history=True)})
     me=g.me; everyone=g.default_role
     ow_admin={everyone:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=False),role:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True),me:discord.PermissionOverwrite(view_channel=True,read_message_history=True,send_messages=True,manage_messages=True)}
@@ -550,13 +606,23 @@ async def configure_server(i: discord.Interaction):
     sign_topic='Inscripciones públicas y /historial-events.'
     admin=discord.utils.get(cat.text_channels,name=ADMIN) or await g.create_text_channel(ADMIN,category=cat,overwrites=ow_admin,topic=admin_topic)
     sign=discord.utils.get(cat.text_channels,name=SIGNUPS) or await g.create_text_channel(SIGNUPS,category=cat,overwrites=ow_sign,topic=sign_topic)
-    await api('upsert_server',server={'id_servidor':str(g.id),'nombre_servidor':g.name,'nombre_clan':g.name,'zona_horaria':'','idioma':'es','id_categoria_eventos':str(cat.id),'id_canal_admin_eventos':str(admin.id),'id_canal_inscripciones':str(sign.id),'id_canal_info_importante':str(info.id),'id_rol_admin_eventos':str(role.id),'id_usuario_instalador':str(i.user.id),'permisos_confirmados':True,'estado_configuracion':'activo','activo':True})
+    await api('upsert_server',server={'id_servidor':str(g.id),'nombre_servidor':g.name,'nombre_clan':g.name,'idioma':'es','zona_horaria':'','id_categoria_eventos':str(cat.id),'id_canal_info_importante':str(info.id),'id_canal_admin_eventos':str(admin.id),'id_canal_inscripciones':str(sign.id),'id_rol_admin_eventos':str(role.id),'id_usuario_instalador':str(i.user.id),'roles_protegidos_ids':json.dumps([str(rid) for rid in protected_role_ids]),'permisos_confirmados':True,'estado_configuracion':'activo','activo':True})
     server_cache.pop(str(g.id), None)
     await admin.edit(topic=admin_topic); await sign.edit(topic=sign_topic)
-    await info.send('**⚙️ Administrar Eventos**\nEn este canal se crean y administran eventos, se aceptan o rechazan invitaciones y se registran resultados. Comandos: `/evento`, `/add-admin`, `/null-admin` y `/zona-horaria`.')
-    await info.send('**✏️ Inscripciones**\nAquí se publican eventos aceptados. Todos pueden inscribirse y consultar `/historial-events`. El nombre de usuario en el juego es obligatorio para el registro de récords y ranking.')
-    await info.send('Configura tu zona horaria personal con `/zona-horaria`. Discord mostrará las horas según la configuración local de cada lector. Borrar una publicación no cancela el evento.')
-    await i.edit_original_response(content=f'Configuración lista: {info.mention}, {admin.mention}, {sign.mention}. Configura tu zona horaria con `/zona-horaria`.', view=None)
+    info_posts = [
+        ('**⚙️ Administrar Eventos**', '**⚙️ Administrar Eventos**\nEn este canal se crean y administran eventos, se aceptan o rechazan invitaciones y se registran resultados. Comandos: `/evento`, `/add-admin`, `/null-admin` y `/zona-horaria`.'),
+        ('**✏️ Inscripciones**', '**✏️ Inscripciones**\nAquí se publican eventos aceptados. Todos pueden inscribirse y consultar `/historial-events`. El nombre de usuario en el juego es obligatorio para el registro de récords y ranking.'),
+        ('Configura tu zona horaria personal', 'Configura tu zona horaria personal con `/zona-horaria`. Discord mostrará las horas según la configuración local de cada lector. Borrar una publicación no cancela el evento.'),
+    ]
+    existing_info_messages = [m async for m in info.history(limit=100) if bot.user and m.author.id == bot.user.id]
+    for prefix, text in info_posts:
+        existing = next((m for m in existing_info_messages if m.content.startswith(prefix)), None)
+        if existing:
+            await existing.edit(content=text)
+        else:
+            created = await info.send(text)
+            existing_info_messages.append(created)
+    await i.edit_original_response(content=f'Configuración lista: {info.mention}, {admin.mention}, {sign.mention}. **Admin Eventos** quedó sobre los roles de miembros y se asignó a la app. Configura tu zona horaria con `/zona-horaria`.', view=None)
 
 
 @bot.tree.command(name='configurar-app', description='Configura Events.xyz en este servidor')
@@ -564,10 +630,21 @@ async def configure_server(i: discord.Interaction):
 async def configure(i: discord.Interaction):
     if not i.user.guild_permissions.manage_guild:
         return await i.response.send_message('Solo alguien con el permiso Gestionar servidor puede configurar la app.', ephemeral=True)
-    await i.response.send_message(
-        'Se crearán o actualizarán la categoría Eventos, sus tres canales y el rol Admin Eventos. ¿Continuar?',
-        view=SetupConfirmView(i.user.id), ephemeral=True,
-    )
+    await i.response.defer(ephemeral=True, thinking=True)
+    try:
+        cfg = await config(i.guild_id)
+        try:
+            saved_role_ids = json.loads((cfg or {}).get('roles_protegidos_ids') or '[]')
+        except (TypeError, ValueError):
+            saved_role_ids = []
+        view = SetupRolesView(i.user.id, i.guild, saved_role_ids)
+        await i.edit_original_response(
+            content='Selecciona los roles de líderes o responsables que deben permanecer por encima de **Admin Eventos**. La selección se guardará para futuras reconfiguraciones. Si no eliges roles, se conservarán por encima los que ya estén sobre el rol de la app. Discord exige que el rol propio de la app esté por encima de los roles que administrará y tenga Gestionar roles.',
+            view=view,
+        )
+    except Exception as ex:
+        log.exception('No se pudo abrir la configuración del servidor')
+        await i.edit_original_response(content=f'No pude cargar la configuración: {ex}', view=None)
 
 class AdminRoleConfirmView(discord.ui.View):
     def __init__(self, owner_id, member_id, add):
@@ -582,9 +659,9 @@ class AdminRoleConfirmView(discord.ui.View):
 
     @discord.ui.button(label='Confirmar', style=discord.ButtonStyle.primary)
     async def confirm(self, interaction, button):
-        if interaction.channel.name != ADMIN:
-            return await interaction.response.edit_message(content=f'Usa este comando en el canal {ADMIN}.', view=None)
         await interaction.response.defer()
+        if not await is_admin_channel(interaction):
+            return await interaction.edit_original_response(content=f'Usa este comando en el canal {ADMIN}.', view=None)
         role = discord.utils.get(interaction.guild.roles, name=ADMIN_ROLE)
         member = interaction.guild.get_member(self.member_id)
         if member is None:
@@ -630,10 +707,11 @@ class AdminMemberPicker(discord.ui.View):
 async def start_admin_member_action(i, add):
     if not await is_event_admin(i):
         return
-    if i.channel.name != ADMIN:
-        return await i.response.send_message(f'Usa este comando en el canal {ADMIN}.', ephemeral=True)
+    await i.response.defer(ephemeral=True, thinking=True)
+    if not await is_admin_channel(i):
+        return await i.edit_original_response(content=f'Usa este comando en el canal {ADMIN}.', view=None)
     verb = 'asignar' if add else 'quitar'
-    await i.response.send_message(f'Selecciona a quién quieres {verb} el rol **Admin Eventos**:', view=AdminMemberPicker(i.user.id, add), ephemeral=True)
+    await i.edit_original_response(content=f'Selecciona a quién quieres {verb} el rol **Admin Eventos**:', view=AdminMemberPicker(i.user.id, add))
 
 
 @bot.tree.command(name='add-admin', description='Selecciona a quién asignar Admin Eventos')
@@ -919,9 +997,10 @@ async def show_event_preview(interaction,draft):
 @app_commands.guild_only()
 async def create_event(i:discord.Interaction):
     if not await is_event_admin(i): return
-    if i.channel.name!=ADMIN: return await i.response.send_message(f'Usa este comando en el canal {ADMIN}.',ephemeral=True)
+    await i.response.defer(ephemeral=True, thinking=True)
+    if not await is_admin_channel(i): return await i.edit_original_response(content=f'Usa este comando en el canal {ADMIN}.', view=None)
     draft = EventDraft(i)
-    await i.response.send_message('Selecciona qué tipo de evento quieres crear:', view=EventTypePickerView(draft), ephemeral=True)
+    await i.edit_original_response(content='Selecciona qué tipo de evento quieres crear:', view=EventTypePickerView(draft))
 
 class HistoryBaseView(discord.ui.View):
     def __init__(self, owner_id, timeout=600):

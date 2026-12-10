@@ -23,6 +23,7 @@ session = None
 translation_cache = {}
 server_cache = {}
 user_timezone_cache = {}
+user_preferences_cache = {}
 CACHE_SECONDS = 300
 
 TIMEZONE_REGIONS = {
@@ -93,15 +94,26 @@ async def user_preferences(user_id):
     uid = str(user_id)
     now = asyncio.get_running_loop().time()
     cached = user_timezone_cache.get(uid)
+    cached = user_preferences_cache.get(uid)
     if cached and cached[0] > now:
         return cached[1]
     result = await api('get_user_preferences', id_usuario_discord=uid)
     user_timezone_cache[uid] = (now + CACHE_SECONDS, result)
+    user_preferences_cache[uid] = (now + CACHE_SECONDS, result)
     return result
 
 async def user_timezone(user_id):
     preferences = await user_preferences(user_id)
     return (preferences or {}).get('zona_horaria')
+
+async def user_language(user_id, guild_id=None):
+    """Preferencia individual; si aún no existe, usa el idioma del servidor."""
+    preferences = await user_preferences(user_id)
+    selected = (preferences or {}).get('idioma_preferido')
+    if selected:
+        return language_code(selected)
+    cfg = await config(guild_id) if guild_id else None
+    return language_code((cfg or {}).get('idioma'))
 
 def parse_local_datetime(value, timezone_name):
     text = str(value or '').strip()
@@ -125,6 +137,13 @@ async def tr(guild_id, key, fallback=None, **variables):
     """Obtiene el texto traducido para el idioma configurado en el servidor."""
     cfg = await config(guild_id) if guild_id else None
     language = language_code((cfg or {}).get('idioma'))
+async def tr(guild_id, key, fallback=None, user_id=None, **variables):
+    """Obtiene traducción individual cuando se conoce al usuario; si no, la del servidor."""
+    if user_id is not None:
+        language = await user_language(user_id, guild_id)
+    else:
+        cfg = await config(guild_id) if guild_id else None
+        language = language_code((cfg or {}).get('idioma'))
     now = asyncio.get_running_loop().time()
     cached = translation_cache.get(language)
     if not cached or cached[0] <= now:
@@ -152,10 +171,16 @@ class DefaultFormat(dict):
         return '{' + key + '}'
 
 async def catalog(guild_id, **filters):
+async def catalog(guild_id, user_id=None, **filters):
     """Lee el catálogo editable de Parametros; los mapas no están codificados aquí."""
     rows = await api('list_maps', **filters)
+    if user_id is not None:
+        language = await user_language(user_id, guild_id)
+    else:
     cfg = await config(guild_id)
     language = language_code((cfg or {}).get('idioma'))
+        cfg = await config(guild_id)
+        language = language_code((cfg or {}).get('idioma'))
     column = LANG_COLUMNS.get(language, 'modalidad_es')
     for row in rows:
         row['_modalidad_visible'] = row.get(column) or row.get('modalidad_es') or ''
@@ -513,6 +538,7 @@ class TimezoneSelect(discord.ui.Select):
             await interaction.response.defer()
             await api('upsert_user_preferences', preferences={'id_usuario_discord': str(interaction.user.id), 'zona_horaria': zone})
             user_timezone_cache.pop(str(interaction.user.id), None)
+            user_preferences_cache.pop(str(interaction.user.id), None)
             await interaction.edit_original_response(content=f'Zona horaria guardada para ti: **{zone}**. Las fechas que ingreses para tus eventos usarán esta zona; Discord mostrará cada fecha según la hora local de cada lector.', view=None)
         except Exception as ex:
             log.exception('No se pudo guardar la zona horaria del usuario')
@@ -525,6 +551,40 @@ class TimezonePickerView(TimezoneOwnerView):
     def __init__(self, owner_id, region, zones):
         super().__init__(owner_id)
         self.add_item(TimezoneSelect(owner_id, region, zones))
+
+class LanguageSelect(discord.ui.Select):
+    LANGUAGES = [
+        ('Español', 'es'), ('English', 'en'), ('Русский', 'ru'),
+        ('Português (Brasil)', 'pt_br'), ('Română', 'ro'),
+    ]
+
+    def __init__(self, owner_id):
+        self.owner_id = int(owner_id)
+        options = [discord.SelectOption(label=label, value=code) for label, code in self.LANGUAGES]
+        super().__init__(placeholder='Selecciona tu idioma', min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction):
+        code = self.values[0]
+        try:
+            await interaction.response.defer(ephemeral=True)
+            await api('upsert_user_preferences', preferences={
+                'id_usuario_discord': str(interaction.user.id),
+                'idioma_preferido': code,
+            })
+            user_preferences_cache.pop(str(interaction.user.id), None)
+            label = dict((code, name) for name, code in self.LANGUAGES)[code]
+            await interaction.edit_original_response(content=f'Idioma personal guardado: **{label}**. Esta preferencia es independiente del idioma y la zona horaria del servidor.', view=None)
+        except Exception as ex:
+            log.exception('No se pudo guardar el idioma personal')
+            if interaction.response.is_done():
+                await interaction.edit_original_response(content=f'No se pudo guardar el idioma: {ex}', view=None)
+            else:
+                await interaction.response.edit_message(content=f'No se pudo guardar el idioma: {ex}', view=None)
+
+class LanguagePickerView(TimezoneOwnerView):
+    def __init__(self, owner_id):
+        super().__init__(owner_id)
+        self.add_item(LanguageSelect(owner_id))
 
 class ProtectedRolesSelect(discord.ui.RoleSelect):
     def __init__(self, view_owner, default_roles):
@@ -613,6 +673,7 @@ async def configure_server(i: discord.Interaction, protected_role_ids):
         ('**⚙️ Administrar Eventos**', '**⚙️ Administrar Eventos**\nEn este canal se crean y administran eventos, se aceptan o rechazan invitaciones y se registran resultados. Comandos: `/evento`, `/add-admin`, `/null-admin` y `/zona-horaria`.'),
         ('**✏️ Inscripciones**', '**✏️ Inscripciones**\nAquí se publican eventos aceptados. Todos pueden inscribirse y consultar `/historial-events`. El nombre de usuario en el juego es obligatorio para el registro de récords y ranking.'),
         ('Configura tu zona horaria personal', 'Configura tu zona horaria personal con `/zona-horaria`. Discord mostrará las horas según la configuración local de cada lector. Borrar una publicación no cancela el evento.'),
+        ('Configura tu zona horaria personal', 'Configura tu idioma personal con `/idioma` y tu zona horaria con `/zona-horaria`. Son preferencias independientes. Discord mostrará las horas según la configuración local de cada lector. Borrar una publicación no cancela el evento.'),
     ]
     existing_info_messages = [m async for m in info.history(limit=100) if bot.user and m.author.id == bot.user.id]
     for prefix, text in info_posts:
@@ -623,6 +684,7 @@ async def configure_server(i: discord.Interaction, protected_role_ids):
             created = await info.send(text)
             existing_info_messages.append(created)
     await i.edit_original_response(content=f'Configuración lista: {info.mention}, {admin.mention}, {sign.mention}. **Admin Eventos** quedó sobre los roles de miembros y se asignó a la app. Configura tu zona horaria con `/zona-horaria`.', view=None)
+    await i.edit_original_response(content=f'Configuración lista: {info.mention}, {admin.mention}, {sign.mention}. **Admin Eventos** quedó sobre los roles de miembros y se asignó a la app. Configura tu idioma con `/idioma` y tu zona horaria con `/zona-horaria`.', view=None)
 
 
 @bot.tree.command(name='configurar-app', description='Configura Events.xyz en este servidor')
@@ -730,6 +792,11 @@ async def null_admin(i: discord.Interaction):
 async def set_timezone(i:discord.Interaction):
     await i.response.send_message('Selecciona tu región horaria:',view=RegionPickerView(i.user.id),ephemeral=True)
 
+@bot.tree.command(name='idioma', description='Configura tu idioma personal para Events.xyz')
+@app_commands.guild_only()
+async def set_language(i: discord.Interaction):
+    await i.response.send_message('Selecciona tu idioma personal:', view=LanguagePickerView(i.user.id), ephemeral=True)
+
 @bot.tree.command(name='servidores-eventos',description='Muestra servidores conectados disponibles para invitar')
 @app_commands.guild_only()
 async def servers(i:discord.Interaction):
@@ -827,6 +894,7 @@ class EventTypeSelect(discord.ui.Select):
             if not zone:
                 return await interaction.edit_original_response(content='Antes de crear un evento, configura tu zona horaria personal con `/zona-horaria`.', view=None)
             rows = await catalog(interaction.guild_id)
+            rows = await catalog(interaction.guild_id, user_id=interaction.user.id)
             if not rows:
                 return await interaction.edit_original_response(content='No hay modalidades o mapas activos en la hoja Parametros.', view=None)
             self.draft.event_type = self.values[0]
